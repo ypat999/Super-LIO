@@ -195,7 +195,18 @@
     lio.observe.trust_force_accept_max_p: 3.0
     lio.observe.trust_force_accept_max_r: 20.0
 
-    # ======================== 16. 可信 Anchor / GICP 重定位 ========================
+    # ======================== 16. 重力观测（新增） ========================
+    # 加速度计方向约束 roll/pitch（yaw 不可观），始终启用、权重远低于激光，
+    # 按激光归一化最小特征值 lam1 连续调制（lam1/1e4）。
+    # acc_max 为权重半衰点，按平台配置；acc_lpf_tau 压震动尖峰。
+    # 本 yaml 同时用于 home 手持回放，取手持值 2.5 / 0.08；
+    # 无人机部署另用平台 yaml（a_max≈3.5 / tau≈0.04）。
+    lio.imu.gravity_obs_en: true
+    lio.imu.acc_max: 2.5
+    lio.imu.acc_lpf_tau: 0.08
+    lio.imu.gravity_sigma: 0.5
+
+    # ======================== 17. 可信 Anchor / GICP 重定位 ========================
     # 可信 Anchor 延迟提交：最近 delay_commit_s 秒的点云先进可撤销队列，
     # 超窗未触发 SUSPECT/LOST 才提交；0 = 关闭。
     lio.anchor.delay_commit_s: 5.0
@@ -237,17 +248,6 @@
     lio.anchor.gicp_handback_corr_r: 1.5
     lio.anchor.gicp_handback_agree_p: 0.30
     lio.anchor.gicp_handback_agree_r: 5.0
-
-    # ======================== 17. 重力观测（新增） ========================
-    # 加速度计方向约束 roll/pitch（yaw 不可观），始终启用、权重远低于激光，
-    # 按激光归一化最小特征值 lam1 连续调制（lam1/1e4）。
-    # acc_max 为权重半衰点，按平台配置；acc_lpf_tau 压震动尖峰。
-    # 本 yaml 同时用于 home 手持回放，取手持值 2.5 / 0.08；
-    # 无人机部署另用平台 yaml（a_max≈3.5 / tau≈0.04）。
-    lio.imu.gravity_obs_en: true
-    lio.imu.acc_max: 2.5
-    lio.imu.acc_lpf_tau: 0.08
-    lio.imu.gravity_sigma: 0.5
 
     # ======================== 18. 诊断 ========================
     # 开启：回放时 DIAG=1 或 --ros-args -p lio.debug.level:=2。
