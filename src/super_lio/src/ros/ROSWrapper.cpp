@@ -501,6 +501,25 @@ void LoadParamFromRos(rclcpp::Node& node)
             << " thresh_motion_k: " << g_thresh_motion_k
             << " delta_interp_en: " << g_delta_interp_en << RESET;
 
+  // 关键帧光度直接法（方案 C，默认关 = 原行为）
+  node.declare_parameter<bool>("lio.observe.photo_en", false);
+  node.get_parameter("lio.observe.photo_en", g_photo_en);
+  node.declare_parameter<double>("lio.observe.photo_kf_interval", 0.3);
+  node.get_parameter("lio.observe.photo_kf_interval", g_photo_kf_interval);
+  node.declare_parameter<int>("lio.observe.photo_stride", 4);
+  node.get_parameter("lio.observe.photo_stride", g_photo_stride);
+  node.declare_parameter<double>("lio.observe.photo_grad_th", 25.0);
+  node.get_parameter("lio.observe.photo_grad_th", g_photo_grad_th);
+  node.declare_parameter<double>("lio.observe.photo_weight", 0.3);
+  node.get_parameter("lio.observe.photo_weight", g_photo_weight);
+  node.declare_parameter<double>("lio.observe.photo_huber", 0.3);
+  node.get_parameter("lio.observe.photo_huber", g_photo_huber);
+  node.declare_parameter<double>("lio.observe.photo_e_max", 0.8);
+  node.get_parameter("lio.observe.photo_e_max", g_photo_e_max);
+  node.declare_parameter<double>("lio.observe.photo_sync_max_dt", 0.12);
+  node.get_parameter("lio.observe.photo_sync_max_dt", g_photo_sync_max_dt);
+  LOG(INFO) << GREEN << " ---> [Param] observe/photo_en: " << g_photo_en << RESET;
+
   node.declare_parameter<bool>("lio.observe.normal_weight_en", false);
   node.get_parameter("lio.observe.normal_weight_en", g_normal_weight_en);
 

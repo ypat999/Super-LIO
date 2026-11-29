@@ -147,6 +147,16 @@ namespace LI2Sup{
   bool   g_normal_weight_en = false;
   double g_normal_sigma = 0.05;
 
+  /// 关键帧光度直接法（方案 C，默认关 = 原行为）
+  bool   g_photo_en = false;
+  double g_photo_kf_interval = 0.3;
+  int    g_photo_stride = 4;
+  double g_photo_grad_th = 25.0;
+  double g_photo_weight = 0.3;
+  double g_photo_huber = 0.3;   // 方向残差量纲：|r|>δ 线性降权
+  double g_photo_e_max = 0.8;   // 方向残差量纲：|r|>0.8 ≈ 梯度转向 >53°（内容变化）
+  double g_photo_sync_max_dt = 0.12;
+
   /// 坏帧护栏（默认开启 skip 模式，与 no-de-check 最佳配置一致）
   bool   g_frame_gap_guard_en = true;
   double g_frame_gap_max = 0.2;

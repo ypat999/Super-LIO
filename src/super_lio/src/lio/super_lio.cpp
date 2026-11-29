@@ -764,6 +764,9 @@ void SuperLIO::stateProcess(){
       Observe();
     }
 
+    // 外部传感器约束注入（默认空实现，未 override 时零影响）
+    ExternalObserve();
+
     checkPoseTrust(sys_pred, cov_pred);
 
     // SUSPECT 帧的决定在本帧内生效：checkPoseTrust 里已置 map_pause_frame_
@@ -799,6 +802,10 @@ void SuperLIO::stateProcess(){
     updateTrustedAnchor(map_write);
     Output();                // world cloud via queue (high precision)
     enqueueDense();          // 全量点异步去畸变/变换（错峰，dense 话题 + pcd 来源）
+    // 关键帧光度直接法：帧尾用本帧后验位姿晋升参考帧（方案 C）
+    if (g_photo_en) {
+      photoUpdate(measures_.lidar.end_time);
+    }
     last_ok_frame_wall_ = std::chrono::steady_clock::now();   // 看门狗心跳
   }
   caceSCPGOData();
@@ -1051,6 +1058,8 @@ void SuperLIO::DenseThread(){
     // 单体化钩子：在话题发布前把同一份全量点云推给派生类（默认空实现，不影响原行为）
     onDenseCloud(dense_body, data.timestamp, data.receive_time);
     data_wrapper_->pub_cloud_body_dense(dense_body, data.timestamp);
+    // 进程内单体扩展：方案 A/B 直接拿全量 body 点云（绕过 DDS）
+    onDenseCloud(dense_body, data.timestamp, 0.0);
 
     // 4. 变换到 world（全量）——仅供 PCD 落盘，world 系全量不再对外发布话题
     CloudPtr dense_world(new PointCloudType());
@@ -2754,6 +2763,425 @@ void SuperLIO::DownSampleOnly(){
   }
 }
 
+// ============================================================================
+// 关键帧光度直接法（方案 C，g_photo_en 默认关 = 原行为）
+// 残差 e = I_near(proj(p_w)) − I_far(proj(p_w))，p_w = T_cur·p_b。
+// 参考帧的 (图像有效时刻, 位姿) 自洽（位姿 = 该帧 ESKF 后验），残差把当前位姿
+// 链到历史轨迹上，每帧压制漂移增量（FL2 滑窗直接法同机制）。
+// 梯度幅值门控：只在文字边缘/结构处产生切向约束，均匀墙面无梯度不添噪。
+// ============================================================================
+
+static void photoPreprocess(const SuperLIO::PhotoImage& img, SuperLIO::PhotoRef& ref) {
+  ref.w = img.w;
+  ref.h = img.h;
+  const size_t n = static_cast<size_t>(img.w) * img.h;
+  ref.gray.resize(n);
+  for (size_t i = 0, j = 0; i < n; ++i, j += 3) {
+    const double g = 0.299 * img.bgr[j + 2] + 0.587 * img.bgr[j + 1] + 0.114 * img.bgr[j];
+    ref.gray[i] = static_cast<uint8_t>(std::min(255.0, std::max(0.0, g)));
+  }
+  const int W = img.w, H = img.h;
+  // 3x3 二项式平滑（[1 2 1]/4，可分离）：梯度残差的雅可比需要图像 Hessian
+  //（Sobel 再 Sobel），8-bit 直接二次求导噪声过大，先压一层。
+  std::vector<float> sm(n);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const size_t i = static_cast<size_t>(y) * W + x;
+      const float l = x > 0 ? ref.gray[i - 1] : ref.gray[i];
+      const float r = x < W - 1 ? ref.gray[i + 1] : ref.gray[i];
+      sm[i] = 0.25f * l + 0.5f * ref.gray[i] + 0.25f * r;
+    }
+  }
+  std::vector<float> gb(n);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const size_t i = static_cast<size_t>(y) * W + x;
+      const size_t up = y > 0 ? i - W : i;
+      const size_t dn = y < H - 1 ? i + W : i;
+      gb[i] = 0.25f * sm[up] + 0.5f * sm[i] + 0.25f * sm[dn];
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    ref.gray[i] =
+        static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, gb[i] + 0.5f)));
+  }
+  ref.gx.assign(n, 0.0f);
+  ref.gy.assign(n, 0.0f);
+  // Sobel 3x3（边界一圈置 0，投影边界检查会避开）
+  for (int y = 1; y < H - 1; ++y) {
+    for (int x = 1; x < W - 1; ++x) {
+      const size_t i = static_cast<size_t>(y) * W + x;
+      const int a = ref.gray[i - W - 1], b = ref.gray[i - W], c = ref.gray[i - W + 1];
+      const int d = ref.gray[i - 1],                        e = ref.gray[i + 1];
+      const int f = ref.gray[i + W - 1], g = ref.gray[i + W], h = ref.gray[i + W + 1];
+      ref.gx[i] = static_cast<float>((c + 2 * e + h) - (a + 2 * d + f));
+      ref.gy[i] = static_cast<float>((f + 2 * g + h) - (a + 2 * b + c));
+    }
+  }
+  // 像素域 Hessian：对 gx/gy 再 Sobel 一次（∂²I/∂u² 等）。hxy 取两个混合
+  // 偏导的均值（理论上相等）。梯度残差 r=ĝ1−ĝ2 的雅可比 ∂ĝ/∂(u,v) = (I−ĝĝᵀ)·H/|g|。
+  ref.hxx.assign(n, 0.0f);
+  ref.hxy.assign(n, 0.0f);
+  ref.hyy.assign(n, 0.0f);
+  std::vector<float> t_sobel_y_gx(n, 0.0f), t_sobel_x_gy(n, 0.0f);
+  for (int y = 1; y < H - 1; ++y) {
+    for (int x = 1; x < W - 1; ++x) {
+      const size_t i = static_cast<size_t>(y) * W + x;
+      const float a = ref.gx[i - W - 1], b = ref.gx[i - W], c = ref.gx[i - W + 1];
+      const float d = ref.gx[i - 1],                     e = ref.gx[i + 1];
+      const float f = ref.gx[i + W - 1], g = ref.gx[i + W], h = ref.gx[i + W + 1];
+      ref.hxx[i] = (c + 2 * e + h) - (a + 2 * d + f);
+      t_sobel_y_gx[i] = (f + 2 * g + h) - (a + 2 * b + c);
+      const float a2 = ref.gy[i - W - 1], b2 = ref.gy[i - W], c2 = ref.gy[i - W + 1];
+      const float d2 = ref.gy[i - 1],                     e2 = ref.gy[i + 1];
+      const float f2 = ref.gy[i + W - 1], g2 = ref.gy[i + W], h2 = ref.gy[i + W + 1];
+      t_sobel_x_gy[i] = (c2 + 2 * e2 + h2) - (a2 + 2 * d2 + f2);
+      ref.hyy[i] = (f2 + 2 * g2 + h2) - (a2 + 2 * b2 + c2);
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    ref.hxy[i] = 0.5f * (t_sobel_y_gx[i] + t_sobel_x_gy[i]);
+  }
+}
+
+void SuperLIO::submitImage(const uint8_t* bgr, int w, int h, double stamp) {
+  if (!g_photo_en || bgr == nullptr || w <= 0 || h <= 0) {
+    return;
+  }
+  PhotoImage im;
+  im.bgr.assign(bgr, bgr + static_cast<size_t>(w) * h * 3);
+  im.w = w;
+  im.h = h;
+  im.stamp = stamp;
+  std::lock_guard<std::mutex> lk(photo_mtx_);
+  photo_imgs_.push_back(std::move(im));
+  while (photo_imgs_.size() > 8) {
+    photo_imgs_.pop_front();
+  }
+}
+
+void SuperLIO::setCameraParams(double fx, double fy, double cx, double cy,
+                               const std::vector<double>& dist,
+                               const std::vector<double>& Rcl,
+                               const std::vector<double>& Pcl,
+                               double img_time_offset) {
+  photo_fx_ = fx;
+  photo_fy_ = fy;
+  photo_cx_ = cx;
+  photo_cy_ = cy;
+  if (dist.size() >= 4) {
+    for (int i = 0; i < 4; ++i) photo_d_[i] = dist[i];
+  }
+  if (Rcl.size() == 9) {
+    photo_R_cl_ << Rcl[0], Rcl[1], Rcl[2], Rcl[3], Rcl[4], Rcl[5], Rcl[6], Rcl[7],
+        Rcl[8];
+  }
+  if (Pcl.size() >= 3) {
+    photo_P_cl_ << Pcl[0], Pcl[1], Pcl[2];
+  }
+  photo_img_offset_ = img_time_offset;
+  photo_cam_ok_ = true;
+  LOG(INFO) << GREEN << " ---> [Photo] cam fx=" << photo_fx_ << " fy=" << photo_fy_
+            << " cx=" << photo_cx_ << " cy=" << photo_cy_
+            << " offset=" << photo_img_offset_
+            << " d=(" << photo_d_[0] << "," << photo_d_[1] << ","
+            << photo_d_[2] << "," << photo_d_[3] << ")"
+            << " Rcl=(" << photo_R_cl_(0, 0) << "," << photo_R_cl_(0, 1) << ","
+            << photo_R_cl_(0, 2) << " ; " << photo_R_cl_(1, 0) << ","
+            << photo_R_cl_(1, 1) << "," << photo_R_cl_(1, 2) << " ; "
+            << photo_R_cl_(2, 0) << "," << photo_R_cl_(2, 1) << ","
+            << photo_R_cl_(2, 2) << ")"
+            << " Pcl=(" << photo_P_cl_(0) << "," << photo_P_cl_(1) << ","
+            << photo_P_cl_(2) << ")" << RESET;
+}
+
+/// 帧尾晋升参考帧：取图像有效时刻最接近本帧的图像，配本帧 ESKF 后验位姿
+/// （失配 ≤ sync 窗，约 2-4 px 投影误差，由 Huber/门控吸收）。
+void SuperLIO::photoUpdate(double t_f) {
+  if (!g_photo_en || !photo_cam_ok_) {
+    return;
+  }
+  PhotoImage img;
+  {
+    std::lock_guard<std::mutex> lk(photo_mtx_);
+    double best_dt = 1e9;
+    for (const auto& im : photo_imgs_) {
+      const double dt = std::abs(im.stamp + photo_img_offset_ - t_f);
+      if (dt < best_dt) {
+        best_dt = dt;
+        img = im;
+      }
+    }
+    if (img.w == 0 || best_dt > g_photo_sync_max_dt) {
+      return;
+    }
+  }
+  const double t_eff = img.stamp + photo_img_offset_;
+  if (!photo_hist_.empty() &&
+      std::abs(photo_hist_.back().stamp - t_eff) < 1e-3) {
+    return;  // 同一图像重复晋升（图像停流时）
+  }
+  PhotoRef ref;
+  photoPreprocess(img, ref);
+  ref.stamp = t_eff;
+  ref.T_wl = kf_->GetSE3();
+  photo_hist_.push_back(std::move(ref));
+  while (photo_hist_.size() > 4) {
+    photo_hist_.pop_front();
+  }
+}
+
+/// 光度残差累加：锚点为 ds_undistort_ 抽稀点，投影到近参考（≈上一帧）与
+/// 远参考（≥ kf_interval 之前）两幅冻结图像，梯度门控 + Huber + 弱权重。
+void SuperLIO::photoAccumulate(const BASIC::SE3& pose, size_t ptsize,
+                               Eigen::Matrix<double, 6, 6>& HTVH,
+                               Eigen::Matrix<double, 6, 1>& HTVr) {
+  if (!g_photo_en || !photo_cam_ok_ || photo_hist_.size() < 2 || ptsize == 0) {
+    return;
+  }
+  const PhotoRef* ref_near = &photo_hist_.back();
+  const PhotoRef* ref_far = nullptr;
+  for (auto it = photo_hist_.rbegin(); it != photo_hist_.rend(); ++it) {
+    if (ref_near->stamp - it->stamp >= g_photo_kf_interval) {
+      ref_far = &*it;
+      break;
+    }
+  }
+  if (ref_far == nullptr) {
+    return;
+  }
+  ++photo_stat_frames_;
+
+  const Eigen::Matrix3d R1 = pose.R_.cast<double>();
+  const Eigen::Vector3d t1 = pose.t_.cast<double>();
+  const Eigen::Matrix3d Rcl = photo_R_cl_.cast<double>();
+  const Eigen::Vector3d Pcl = photo_P_cl_.cast<double>();
+  const double fx = photo_fx_, fy = photo_fy_;
+  const double cx = photo_cx_, cy = photo_cy_;
+  const double k1 = photo_d_[0], k2 = photo_d_[1];
+  const double p1 = photo_d_[2], p2 = photo_d_[3];
+
+  // 投影：p_w -> 参考帧像素 (u,v)；P = ∂(u,v)/∂p_c (2x3)。返回 false = 不可见。
+  // fail 码（可选出参）：1 = 相机后方（z<0.5），2 = 出图像边界——诊断用。
+  auto project = [&](const PhotoRef& ref, const Eigen::Vector3d& p_w, double& u,
+                     double& v, Eigen::Matrix<double, 2, 3>& P,
+                     int* fail = nullptr) -> bool {
+    const Eigen::Matrix3d Rw = ref.T_wl.R_.cast<double>();
+    const Eigen::Vector3d tw = ref.T_wl.t_.cast<double>();
+    const Eigen::Vector3d p_c = Rcl * (Rw.transpose() * (p_w - tw)) + Pcl;
+    if (p_c.z() < 0.5) {
+      if (fail) *fail = 1;
+      return false;
+    }
+    const double x = p_c.x() / p_c.z(), y = p_c.y() / p_c.z();
+    const double r2 = x * x + y * y;
+    const double fr = 1.0 + k1 * r2 + k2 * r2 * r2;
+    const double xd = x * fr + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+    const double yd = y * fr + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+    u = fx * xd + cx;
+    v = fy * yd + cy;
+    if (u < 1.0 || v < 1.0 || u > ref.w - 2 || v > ref.h - 2) {
+      if (fail) *fail = 2;
+      return false;
+    }
+    const double iz = 1.0 / p_c.z();
+    const double dxd_dx = fr + x * (2.0 * k1 * x + 4.0 * k2 * x * r2) + 2.0 * p1 * y + 6.0 * p2 * x;
+    const double dxd_dy = x * (2.0 * k1 * y + 4.0 * k2 * y * r2) + 2.0 * p1 * x + 2.0 * p2 * y;
+    const double dyd_dx = y * (2.0 * k1 * x + 4.0 * k2 * x * r2) + 2.0 * p1 * y + 2.0 * p2 * x;
+    const double dyd_dy = fr + y * (2.0 * k1 * y + 4.0 * k2 * y * r2) + 6.0 * p1 * y + 2.0 * p2 * x;
+    P << fx * dxd_dx * iz, fx * dxd_dy * iz, -fx * (dxd_dx * x + dxd_dy * y) * iz,
+        fy * dyd_dx * iz, fy * dyd_dy * iz, -fy * (dyd_dx * x + dyd_dy * y) * iz;
+    return true;
+  };
+  // 参考帧双线性采样（灰度 + 梯度 + Hessian）
+  auto sample = [&](const PhotoRef& ref, double u, double v, float& I, float& gx,
+                    float& gy, float& hx, float& hxy, float& hy) {
+    const int iu = static_cast<int>(u), iv = static_cast<int>(v);
+    const double a = u - iu, b = v - iv;
+    const size_t i00 = static_cast<size_t>(iv) * ref.w + iu;
+    const size_t i10 = i00 + 1, i01 = i00 + ref.w, i11 = i01 + 1;
+    const auto bl = [&](const std::vector<float>& f) {
+      return static_cast<float>((1 - a) * (1 - b) * f[i00] + a * (1 - b) * f[i10] +
+                                (1 - a) * b * f[i01] + a * b * f[i11]);
+    };
+    const auto bl8 = [&](const std::vector<uint8_t>& f) {
+      return static_cast<float>((1 - a) * (1 - b) * f[i00] + a * (1 - b) * f[i10] +
+                                (1 - a) * b * f[i01] + a * b * f[i11]);
+    };
+    I = bl8(ref.gray);
+    gx = bl(ref.gx);
+    gy = bl(ref.gy);
+    hx = bl(ref.hxx);
+    hxy = bl(ref.hxy);
+    hy = bl(ref.hyy);
+  };
+
+  const double grad_th2 = g_photo_grad_th * g_photo_grad_th;
+  double abs_e_sum = 0.0;
+  int n_used = 0;
+  int n_gate = 0;
+  int n_zfail = 0, n_bfail = 0, n_efail = 0;
+  const bool dump_frame = (photo_stat_frames_ == 1);
+  std::string dump;
+  int n_dump = 0;
+  if (dump_frame) {
+    LOG(INFO) << "[Photo] pose t=(" << t1(0) << "," << t1(1) << "," << t1(2)
+              << ") ref_near stamp=" << ref_near->stamp << " t=("
+              << ref_near->T_wl.t_(0) << "," << ref_near->T_wl.t_(1) << ","
+              << ref_near->T_wl.t_(2) << ") ref_far stamp=" << ref_far->stamp
+              << " t=(" << ref_far->T_wl.t_(0) << "," << ref_far->T_wl.t_(1)
+              << "," << ref_far->T_wl.t_(2) << ")";
+  }
+  // ---- 第一遍：投影 + 双线性采样，缓存梯度门通过的对 ----
+  struct Samp {
+    Eigen::Vector3d p_b;
+    double u1, v1, u2, v2;
+    Eigen::Matrix<double, 2, 3> P1, P2;
+    float g1x, g1y, g2x, g2y;
+    float hxx1, hxy1, hyy1, hxx2, hxy2, hyy2;
+  };
+  std::vector<Samp> samps;
+  samps.reserve(ptsize / static_cast<size_t>(g_photo_stride) + 1);
+  for (size_t i = 0; i < ptsize; i += static_cast<size_t>(g_photo_stride)) {
+    const auto& pt = ds_undistort_->points[i];
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) {
+      continue;
+    }
+    const Eigen::Vector3d p_b(pt.x, pt.y, pt.z);
+    const Eigen::Vector3d p_w = R1 * p_b + t1;
+    int f1 = 0, f2 = 0;
+    double u1, v1, u2, v2;
+    Eigen::Matrix<double, 2, 3> P1, P2;
+    const bool v1ok = project(*ref_near, p_w, u1, v1, P1, &f1);
+    const bool v2ok = v1ok ? project(*ref_far, p_w, u2, v2, P2, &f2) : false;
+    if (dump_frame && n_dump < 8) {
+      ++n_dump;
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "[Photo] p_b=(%.2f,%.2f,%.2f) u1=%.1f v1=%.1f f1=%d u2=%.1f v2=%.1f f2=%d\n",
+                    p_b(0), p_b(1), p_b(2), u1, v1, f1, u2, v2, f2);
+      dump += buf;
+    }
+    if (!v1ok) {
+      if (f1 == 1) ++n_zfail; else ++n_bfail;
+      continue;
+    }
+    if (!v2ok) {
+      if (f2 == 1) ++n_zfail; else ++n_bfail;
+      continue;
+    }
+    ++n_gate;
+    Samp s;
+    s.p_b = p_b;
+    s.u1 = u1; s.v1 = v1; s.u2 = u2; s.v2 = v2;
+    s.P1 = P1; s.P2 = P2;
+    float I1, I2;  // 方向残差不使用灰度幅值，仅梯度/Hessian
+    sample(*ref_near, u1, v1, I1, s.g1x, s.g1y, s.hxx1, s.hxy1, s.hyy1);
+    sample(*ref_far, u2, v2, I2, s.g2x, s.g2y, s.hxx2, s.hxy2, s.hyy2);
+    if (s.g1x * s.g1x + s.g1y * s.g1y < grad_th2 ||
+        s.g2x * s.g2x + s.g2y * s.g2y < grad_th2) {
+      continue;  // 梯度门控：无纹理处无约束
+    }
+    samps.push_back(std::move(s));
+  }
+  if (samps.size() < 3) {
+    // 纹理不足：本帧无光度约束（不添噪）
+    if (photo_stat_frames_ % 50 == 0) {
+      LOG(INFO) << GREEN << " ---> [Photo] frames=" << photo_stat_frames_
+                << " 本帧纹理不足，跳过（samps=" << samps.size() << "）" << RESET;
+    }
+    return;
+  }
+
+  // ---- 第二遍：梯度方向残差与雅可比累加 ----
+  // 残差 r = ĝ1 − ĝ2 ∈ R²（单位梯度方向差）：对任何 a·I+b 仿射光照变换严格
+  // 不变（bright 屏幕墙自动曝光实测 0.3s 内增益 ~2 倍，灰度残差被光照主导、
+  // 沿墙面切向几何退化方向灌入轨迹）；缓变空间亮度场亦被压成导数量级。
+  // 雅可比：∂ĝ/∂(u,v) = (I−ĝĝᵀ)·H/|g|（像素域），∂(u,v)/∂ξ = P·Gt（与点面
+  // 残差同 body 右扰动约定）：J = [−M·[p_b]×, M]，M = A1·P1·Gt1 − A2·P2·Gt2，
+  // A_k = (I−ĝ1ĝ1ᵀ)·H_k/|g_k|。两参考图像相同时 r=0（自洽性成立）。
+  const Eigen::Matrix3d Gt1 =
+      Rcl * ref_near->T_wl.R_.cast<double>().transpose() * R1;
+  const Eigen::Matrix3d Gt2 =
+      Rcl * ref_far->T_wl.R_.cast<double>().transpose() * R1;
+  // 低梯度点方向噪声大（8-bit 量化 σ_ĝ ~ σ_I/|g|），按边缘强度降权，
+  // 150 级以上饱和（文字边缘 |g| 普遍 >200）
+  auto edge_w = [](float nx, float ny) {
+    return std::min(1.0f, 0.5f * (std::min(1.0f, nx / 150.0f) +
+                                  std::min(1.0f, ny / 150.0f)));
+  };
+  for (const auto& s : samps) {
+    const double n1 = std::sqrt(static_cast<double>(s.g1x) * s.g1x +
+                                static_cast<double>(s.g1y) * s.g1y);
+    const double n2 = std::sqrt(static_cast<double>(s.g2x) * s.g2x +
+                                static_cast<double>(s.g2y) * s.g2y);
+    Eigen::Vector2d g1(s.g1x / n1, s.g1y / n1);
+    Eigen::Vector2d g2(s.g2x / n2, s.g2y / n2);
+    Eigen::Vector2d r = g1 - g2;
+    const double r_abs = r.norm();
+    // 方向差硬门控：超过阈值视为局部结构变化（屏幕画面切换），丢弃
+    if (r_abs > g_photo_e_max) {
+      ++n_efail;
+      continue;
+    }
+    Eigen::Matrix2d H1, H2;
+    H1 << s.hxx1 / n1, s.hxy1 / n1, s.hxy1 / n1, s.hyy1 / n1;
+    H2 << s.hxx2 / n2, s.hxy2 / n2, s.hxy2 / n2, s.hyy2 / n2;
+    const Eigen::Matrix2d A1 =
+        (Eigen::Matrix2d::Identity() - g1 * g1.transpose()) * H1;
+    const Eigen::Matrix2d A2 =
+        (Eigen::Matrix2d::Identity() - g2 * g2.transpose()) * H2;
+    const Eigen::Matrix<double, 2, 3> Mn = A1 * s.P1 * Gt1;
+    const Eigen::Matrix<double, 2, 3> Mf = A2 * s.P2 * Gt2;
+    const Eigen::Matrix<double, 2, 3> M = Mn - Mf;
+    Eigen::Matrix3d pbx;
+    pbx << 0.0, -s.p_b.z(), s.p_b.y(), s.p_b.z(), 0.0, -s.p_b.x(), -s.p_b.y(),
+        s.p_b.x(), 0.0;
+    Eigen::Matrix<double, 2, 6> J;
+    J.leftCols<3>() = -M * pbx;
+    J.rightCols<3>() = M;
+    const double w_h = (r_abs <= g_photo_huber) ? 1.0 : g_photo_huber / r_abs;
+    const double w = g_photo_weight * w_h *
+                     edge_w(s.g1x, s.g1y) * edge_w(s.g2x, s.g2y);
+    HTVH += J.transpose() * w * J;
+    HTVr -= J.transpose() * (w * r);
+    abs_e_sum += r_abs;
+    ++n_used;
+  }
+  photo_stat_pts_ += static_cast<uint64_t>(n_used);
+  photo_stat_gate_ += static_cast<uint64_t>(n_gate);
+  photo_stat_zfail_ += static_cast<uint64_t>(n_zfail);
+  photo_stat_bfail_ += static_cast<uint64_t>(n_bfail);
+  photo_stat_efail_ += static_cast<uint64_t>(n_efail);
+  photo_stat_abs_e_ += abs_e_sum;
+  if (dump_frame && !dump.empty()) {
+    LOG(INFO) << "[Photo] 首帧投影样本（f=1 相机后方 / f=2 出界）:\n" << dump;
+  }
+  if (photo_stat_frames_ % 50 == 0) {
+    const double nf = static_cast<double>(photo_stat_frames_ % 50 == 0 ? 50 : 1);
+    LOG(INFO) << GREEN << " ---> [Photo] frames=" << photo_stat_frames_
+              << " used/frame="
+              << static_cast<double>(photo_stat_pts_) / nf
+              << " gate/frame="
+              << static_cast<double>(photo_stat_gate_) / nf
+              << " zfail/frame="
+              << static_cast<double>(photo_stat_zfail_) / nf
+              << " bfail/frame="
+              << static_cast<double>(photo_stat_bfail_) / nf
+              << " efail/frame="
+              << static_cast<double>(photo_stat_efail_) / nf
+              << " mean|r|="
+              << (photo_stat_pts_ > 0 ? photo_stat_abs_e_ / photo_stat_pts_
+                                      : 0.0)
+              << RESET;
+    photo_stat_pts_ = 0;
+    photo_stat_gate_ = 0;
+    photo_stat_zfail_ = 0;
+    photo_stat_bfail_ = 0;
+    photo_stat_efail_ = 0;
+    photo_stat_abs_e_ = 0.0;
+  }
+}
+
 /// ESKF 观测更新：对每个点查询 IVox 邻域、拟合平面、构建雅可比，
 /// 迭代更新状态；首次迭代直接顺序访问，后续迭代使用紧凑索引
 void SuperLIO::Observe(){
@@ -3192,6 +3620,11 @@ void SuperLIO::Observe(){
       sum_HTVH = S.asDiagonal() * sum_HTVH * S.asDiagonal();
       sum_HTVr = S.cwiseProduct(sum_HTVr);
     }
+
+    // ---- 关键帧光度残差（方案 C）：与点面残差同信息形式累加 ----
+    // 放在退化截断/运动方向截断/旋转放权之后：光度约束正是为屏幕墙退化方向补
+    // 信息，不应被退化截断削掉；累加到最终法方程再统一求解。
+    photoAccumulate(pose, ptsize, sum_HTVH, sum_HTVr);
 
     HTVH = sum_HTVH.cast<scalar>();
     HTVr = sum_HTVr.cast<scalar>();

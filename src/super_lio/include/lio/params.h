@@ -238,6 +238,26 @@ namespace LI2Sup{
   extern bool   g_normal_weight_en;
   extern double g_normal_sigma;
 
+  /// ===== 关键帧光度直接法（方案 C，默认关 = 原行为）=====
+  /// 残差 e = I_cur(proj(p_w)) − I_ref(proj(p_w))，参考为历史帧灰度+梯度图
+  /// （位姿冻结为该图像有效时刻的 ESKF 后验）。梯度幅值门控保证只在
+  /// 文字边缘/结构处产生约束（切向），均匀墙面无梯度不添噪。
+  extern bool   g_photo_en;
+  /// 参考帧 B（远参考）与 A（近参考）的最小时间间隔（s）
+  extern double g_photo_kf_interval;
+  /// 锚点抽稀步长：ds_undistort_ 每 stride 点取 1 个光度锚点
+  extern int    g_photo_stride;
+  /// 双侧梯度幅值门（像素灰度/px）：min(|∇I_cur|,|∇I_ref|) 低于此值丢弃
+  extern double g_photo_grad_th;
+  /// 光度残差总权重（相对点面残差 obs_weight 的量级，弱先验）
+  extern double g_photo_weight;
+  /// 方向残差 Huber δ（无量纲，|r|∈[0,2]）
+  extern double g_photo_huber;
+  /// 方向残差硬门控：超过视为局部结构变化（屏幕内容切换），丢弃该点
+  extern double g_photo_e_max;
+  /// 图像有效时刻（stamp+offset）与参考帧位姿时刻的最大失配（s）
+  extern double g_photo_sync_max_dt;
+
   /// ===== 坏帧护栏 =====
   /// 实测（楼梯 bag 悬停崩塌）：处理停顿会让 imu_buffer_ 欠载，一帧 100 ms 的雷达
   /// 只有 55 ms 的 IMU 覆盖，去畸变用残缺轨迹把点云扭坏，配准一次跳变 1~3.7 m。
