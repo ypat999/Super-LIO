@@ -43,12 +43,6 @@ public:
   void setROSWrapper(const ROSWrapper::Ptr& wrapper){
     data_wrapper_ = wrapper;
   }
-  /// 外部传感器观测注入钩子（视觉等）：默认空实现。
-  /// 派生类 override 后，在每帧雷达观测之后、建图与输出之前写回 ESKF。
-  /// 未 override 时整条链路与纯 LIO 逐位一致。
-  virtual void ExternalObserve() {}
-  /// 供派生类访问滤波器；线程安全由 ESKF 内部递归锁保证。
-  ESKF::Ptr eskf() const { return kf_; }
 
   /// ---- 关键帧光度直接法（方案 C，默认关；g_photo_en 打开时生效）----
   /// 图像缓冲项（BGR 拷贝）
@@ -194,14 +188,6 @@ protected:
   void enqueueDense();
   void caceSCPGOData();
   void ProcessCaceMap(const std::string& output_name, bool filtered);
-
-  // ---- 进程内单体扩展点（方案 A/B 绕开 DDS 直连视觉支路） ----
-  /// 每帧输出（里程计 + body/world 点云）发布后回调；默认空实现，子类可覆盖。
-  virtual void onLioOutput(const OutputData&) {}
-  /// 全量 body 点云发布后回调；stamp = 状态时间戳，receive_time = 雷达到达时刻
-  /// （生产分支未传递到达时刻，恒为 0）。
-  virtual void onDenseCloud(const BASIC::CloudPtr&, double /*stamp*/,
-                            double /*receive_time*/) {}
 
   using StateFn = void (SuperLIO::*)();
   using OctVoxMapType = OctVoxMap<BASIC::V3, BASIC::scalar>;
