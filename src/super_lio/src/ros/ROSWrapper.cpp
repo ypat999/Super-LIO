@@ -1344,8 +1344,9 @@ void ROSWrapper::imuOutputThread() {
       odom_robo.twist.twist.angular.x = w_robo_body[0];
       odom_robo.twist.twist.angular.y = w_robo_body[1];
       odom_robo.twist.twist.angular.z = w_robo_body[2];
-      // 通信节点发给 PX4 的就是这一路 (/lio/robo/odom)：协方差恒为 0，
-      // 由 PX4 EKF2 抬回名义噪声；带协方差的 10Hz /lio/odom 供 safety 监看。
+      // 高频支路 (/lio/robo/odom) 协方差恒为 0。注意：当前 comms 真机实际订阅
+      // 10Hz /lio/odom，并非这一路；保留零协方差是为高频消费方/将来切换准备。
+      // 带协方差的 10Hz /lio/odom 同时供 safety 监看与当前 comms EV 转发。
       zeroOdometryCovariance(odom_robo);
       pub_robo_odom_->publish(odom_robo);
       if(data.receive_time > 0.0){
