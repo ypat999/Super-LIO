@@ -84,6 +84,14 @@ public:
   using Ptr = std::shared_ptr<ROSWrapper>;
   bool sync_measure(MeasureGroup&);
 
+  /// Deterministic offline bag feeding: invoke the same validation/conversion
+  /// paths as the ROS subscriptions. The caller drives SuperLIO::process().
+  void offlineFeedImu(const sensor_msgs::msg::Imu::SharedPtr& msg) { imuHandler(msg); }
+#ifdef LIVOX_SUPPORT
+  void offlineFeedLivoxCustom(
+      const livox_ros_driver2::msg::CustomMsg::SharedPtr& msg) { livoxHandler(msg); }
+#endif
+
   /// 看门狗用：非阻塞读取同步缓冲状态（try_lock，拿不到锁立即返回 false，
   /// 绝不阻塞调用线程 —— 停摆现场恰恰可能是缓冲锁被占住）。
   bool getBufferStats(size_t& lidar_n, size_t& imu_n,
