@@ -158,6 +158,15 @@ inline void voxelDownsampleCapped(const BASIC::CloudPtr& in, BASIC::CloudPtr& ou
 } // anonymous namespace
 
 namespace LI2Sup{
+namespace {
+std::mutex g_iterative_pose_observation_mutex;
+SuperLIO::IterativePoseObservationFn g_iterative_pose_observation_fn;
+}  // namespace
+
+void SuperLIO::setGlobalIterativePoseObservationFn(IterativePoseObservationFn fn) {
+  std::lock_guard<std::mutex> lock(g_iterative_pose_observation_mutex);
+  g_iterative_pose_observation_fn = std::move(fn);
+}
 
 /// 平面拟合：用 N 个点拟合平面 ax+by+cz+1=0，返回法向量系数 abcd
 /// 若给出 max_abs_dist，则输出参与拟合点中的最大 |dist|（作为平面质量指标）
@@ -1058,8 +1067,6 @@ void SuperLIO::DenseThread(){
     // 单体化钩子：在话题发布前把同一份全量点云推给派生类（默认空实现，不影响原行为）
     onDenseCloud(dense_body, data.timestamp, data.receive_time);
     data_wrapper_->pub_cloud_body_dense(dense_body, data.timestamp);
-    // 进程内单体扩展：方案 A/B 直接拿全量 body 点云（绕过 DDS）
-    onDenseCloud(dense_body, data.timestamp, 0.0);
 
     // 4. 变换到 world（全量）——仅供 PCD 落盘，world 系全量不再对外发布话题
     CloudPtr dense_world(new PointCloudType());
@@ -3625,6 +3632,24 @@ void SuperLIO::Observe(){
     // 放在退化截断/运动方向截断/旋转放权之后：光度约束正是为屏幕墙退化方向补
     // 信息，不应被退化截断削掉；累加到最终法方程再统一求解。
     photoAccumulate(pose, ptsize, sum_HTVH, sum_HTVr);
+
+    // 外部迭代内位姿观测（当前为 B 视觉因子）。放在 LiDAR 退化截断之后，
+    // 避免视觉的新增信息被误当成 LiDAR 退化子空间再次截断；H 与 r 同步累加。
+    {
+      IterativePoseObservationFn observation_fn;
+      {
+        std::lock_guard<std::mutex> lock(g_iterative_pose_observation_mutex);
+        observation_fn = g_iterative_pose_observation_fn;
+      }
+      const auto external_pose = observation_fn
+                                     ? observation_fn(kf_state, iter_num)
+                                     : IterativePoseObservation{};
+      if (external_pose.valid && external_pose.H.allFinite() &&
+          external_pose.r.allFinite()) {
+        sum_HTVH += external_pose.H;
+        sum_HTVr += external_pose.r;
+      }
+    }
 
     HTVH = sum_HTVH.cast<scalar>();
     HTVr = sum_HTVr.cast<scalar>();

@@ -107,6 +107,8 @@ public:
     return current_time_;
   }
 
+  bool IsInitialized() const { return init_.load(std::memory_order_acquire); }
+
   SysState GetSysState() const {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     return SysState(current_time_, R_, p_, v_, bg_, ba_);

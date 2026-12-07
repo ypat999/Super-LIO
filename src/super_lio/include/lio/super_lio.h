@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <memory>
+#include <functional>
 
 #include <pcl/io/pcd_io.h>
 #include <pcl/PCLPointCloud2.h>
@@ -90,6 +91,19 @@ public:
   /// 调用 eskf()->UpdateObserveFull(...) 写回约束。
   /// 未 override 时整条链路与纯 LIO 逐位一致。
   virtual void ExternalObserve() {}
+
+  /// 迭代内 6 维位姿观测钩子。与 ExternalObserve 的“观测后再更新”不同，
+  /// 这里返回的 H/r 会在同一次 ESKF 迭代中与 LiDAR 法方程相加，并且每轮都以
+  /// 当前 kf_state 调用。未覆写时 H/r 保持零，不改变纯 LIO。
+  struct IterativePoseObservation {
+    bool valid{false};
+    double stamp{0.0};
+    Eigen::Matrix<double, 6, 6> H{Eigen::Matrix<double, 6, 6>::Zero()};
+    Eigen::Matrix<double, 6, 1> r{Eigen::Matrix<double, 6, 1>::Zero()};
+  };
+  using IterativePoseObservationFn =
+      std::function<IterativePoseObservation(const ESKF::KFState&, int)>;
+  static void setGlobalIterativePoseObservationFn(IterativePoseObservationFn fn);
 
   /// 供派生类/外部调用者访问滤波器；线程安全由 ESKF 内部递归锁保证。
   ESKF::Ptr eskf() const { return kf_; }
