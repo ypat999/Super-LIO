@@ -1901,14 +1901,15 @@ void ROSWrapper::saveMapServiceCallback(const std_srvs::srv::Trigger::Request::S
     super_lio_->saveMap();
     super_lio_->printTimeRecord();
     
+    // 必须先在 paused_=true 的保护下完成 IMU reset，再恢复 process/dense 线程。
+    // 否则下一帧可能在 reset 清时间基准的途中开始传播与去畸变。
+    LOG(INFO) << YELLOW << " ---> [Service] Resetting IMU pre-integration..." << RESET;
+    super_lio_->resetIMUIntegration();
+
     LOG(INFO) << YELLOW << " ---> [Service] Resuming LIO processing..." << RESET;
     super_lio_->resumeProcessing();
     resume_guard.active = false;
-    
-    LOG(INFO) << YELLOW << " ---> [Service] Resetting IMU pre-integration..." << RESET;
-    super_lio_->resetIMUIntegration();
-    // 重置计数在 SuperLIO::resetIMUIntegration() 内统一上报（单一收敛点），此处不重复计数
-    
+
     LOG(INFO) << GREEN << " ---> [Service] Map saved successfully, LIO resumed" << RESET;
     response->success = true;
     response->message = "Map saved successfully, LIO processing resumed and IMU pre-integration reset";

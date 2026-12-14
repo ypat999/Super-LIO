@@ -261,6 +261,11 @@ bool ESKF::Predict(const IMUData& imu, double max_dt) {
   if(last_imu_time_ < 0){
     last_imu_time_ = imu.secs;
     last_imu_ = imu;
+    // reset 后首个 IMU 只对齐积分基准，同时重锚动态状态和观测边界；
+    // 否则旧的 current_obs_time_ 会让下一帧出现负 dt，首状态也会保留旧时间。
+    current_time_ = imu.secs;
+    last_obs_time_ = imu.secs;
+    current_obs_time_ = imu.secs;
     return false;
   }
 
@@ -449,9 +454,12 @@ void ESKF::ResetIMUIntegration() {
 
   last_imu_time_ = -1.0;
   last_imu_ = IMUData();
-  last_obs_time_ = 0.0;
-  current_obs_time_ = 0.0;
-  current_time_ = 0.0;
+  // reset 只清空 IMU 积分基准，不能把时间置回 0：否则下一帧
+  // Propagation_Undistort() 的首状态时间为 0，而雷达点仍是 ROS 纪元时间，
+  // 去畸变会长达约 1.8e9 s 的外推并产生 1e17 m 坏点。
+  // 将观测边界重锚到当前有效状态；首个新 IMU 到达时还会再次对齐 current_time_。
+  last_obs_time_ = current_time_;
+  current_obs_time_ = current_time_;
 }
 
 }

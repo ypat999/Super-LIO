@@ -8,6 +8,7 @@
 #include <sstream>
 #include <filesystem>
 #include <algorithm>
+#include <cmath>
 
 
 using namespace BASIC;
@@ -38,6 +39,28 @@ inline void transformPointCloudRt(const pcl::PointCloud<pcl::PointXYZI>& src,
   dst.width = dst.size();
   dst.height = 1;
   dst.is_dense = src.is_dense;
+}
+
+template <typename PointT>
+size_t removeInvalidPoints(pcl::PointCloud<PointT>& cloud, bool check_sensor_range) {
+  size_t write = 0;
+  for (const auto& pt : cloud.points) {
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+    if (check_sensor_range) {
+      const float d2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+      if (d2 >= LI2Sup::g_maxrange2) continue;
+    } else if (std::max({std::fabs(pt.x), std::fabs(pt.y), std::fabs(pt.z)}) > 1.0e6f) {
+      // world 坐标是局部地图坐标；1e6 m 仅用于拦住错误位姿产生的天文数字。
+      continue;
+    }
+    cloud.points[write++] = pt;
+  }
+  const size_t removed = cloud.size() - write;
+  cloud.resize(write);
+  cloud.width = static_cast<uint32_t>(write);
+  cloud.height = 1;
+  cloud.is_dense = false;
+  return removed;
 }
 
 } // anonymous namespace
@@ -703,13 +726,17 @@ void SuperLIO::DenseThread(){
       pt.z = dR(2,0)*px + dR(2,1)*py + dR(2,2)*pz + dp[2];
     }
 
-    // 3. 发布 cloud_body_dense（机体系全量）
+    // 3. delta 修正后再次剔除非法/超量程点，避免错误外推污染发布与地图。
+    removeInvalidPoints(*dense_body, true);
+
+    // 4. 发布 cloud_body_dense（机体系全量）
     data_wrapper_->pub_cloud_body_dense(dense_body, data.timestamp);
 
     // 4. 变换到 world（全量）——仅供 PCD 落盘，world 系全量不再对外发布话题
     CloudPtr dense_world(new PointCloudType());
     if(g_save_map){
       transformPointCloudRt(*dense_body, *dense_world, data.T_corrected.R_, data.T_corrected.t_);
+      removeInvalidPoints(*dense_world, false);
     }
 
     // 5. pcd 累积 + 保存（world 系全量点作为 pcd 来源）
@@ -1147,15 +1174,19 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
 
   const size_t M = propagate_states.size();
   if (M < 2) {
-    // No IMU intervals to interpolate between; copy raw points directly
+    // 没有 IMU 区间时不能做运动补偿，但仍须复制完整字段并剔除非法点。
+    size_t write_idx = 0;
     for (size_t i = 0; i < ptsize; ++i) {
       const auto& pt = raw_pc->points[i];
-      auto& pt_full = out_pc->points[i];
-      pt_full.x = pt.x;
-      pt_full.y = pt.y;
-      pt_full.z = pt.z;
-      pt_full.intensity = pt.intensity;
+      if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z)) continue;
+      if (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z >= g_maxrange2) continue;
+      auto& dst = out_pc->points[write_idx++];
+      dst.x = pt.x;
+      dst.y = pt.y;
+      dst.z = pt.z;
+      dst.intensity = pt.intensity;
     }
+    out_pc->resize(write_idx);
     return;
   }
 
@@ -1169,6 +1200,7 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     double dt_inv;       // 1.0 / dt
     double time_start;   // interval start time
     double time_end;     // interval end time
+    bool valid;          // 时间连续且 dt 合理，允许用于点运动补偿
   };
 
   std::vector<IntervalCache> interval_cache(M - 1);
@@ -1184,13 +1216,39 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     // State-derived w lags by one Predict call and causes skew during
     // direction reversals (state.w still reflects old rotation direction).
     ic.omega_body = (j < imu_gyr.size()) ? imu_gyr[j] : s0.w;
-    ic.dt_inv = 1.0 / (s1.time - s0.time);
     ic.time_start = s0.time;
     ic.time_end = s1.time;
+    const double dt = s1.time - s0.time;
+    // 正常 IMU 间隔约 5 ms。0.25 s 已覆盖调度抖动；更大的区间不能用于
+    // tau 多项式外推，尤其要拦住 reset 时间从 0 跳到 ROS 纪元的首个区间。
+    ic.valid = std::isfinite(dt) && dt > 0.0 && dt <= 0.25;
+    ic.dt_inv = ic.valid ? 1.0 / dt : 0.0;
   }
 
   // 预提取 offset_time 到连续数组，改善 cache 局部性
+  const double front_time = propagate_states.front().time;
   const double back_time = propagate_states.back().time;
+  if (!std::isfinite(front_time) || !std::isfinite(back_time) || back_time <= front_time) {
+    LOG(WARNING) << "[Undistort] IMU 传播时间区间无效: front=" << front_time
+                 << " back=" << back_time << "，本帧不做去畸变";
+    out_pc->clear();
+    return;
+  }
+  // 点时间只允许落在本次扫描对应的 IMU 覆盖区间。正常 Livox 帧内 offset
+  // 约 0~0.1 s；若时间戳/reset 基准相差整个 ROS 纪元，绝不能外推。
+  const double max_point_time_skew = std::max(1.0, back_time - front_time + 0.25);
+  size_t rejected_time = 0;
+  size_t rejected_range = 0;
+  size_t rejected_result = 0;
+  auto log_rejections = [&]() {
+    if (rejected_time + rejected_range + rejected_result == 0) return;
+    static long log_count = 0;
+    if (++log_count % 20 == 1) {
+      LOG(WARNING) << "[Undistort] 剔除无有效 IMU 覆盖/超量程/非法结果点: time="
+                   << rejected_time << " range=" << rejected_range
+                   << " result=" << rejected_result << "（第 " << log_count << " 次）";
+    }
+  };
   std::vector<double> offset_times(ptsize);
   for (size_t i = 0; i < ptsize; ++i) {
     offset_times[i] = start_time + raw_pc->points[i].offset_time;
@@ -1202,10 +1260,20 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
   for (size_t idx = 0; idx < ptsize; ++idx) {
     const auto& pt = raw_pc->points[idx];
 
-    double query_time = offset_times[idx];
-    if (query_time > back_time) {
-      // 超出 IMU 覆盖范围，无法去畸变：剔除而不是原样透传，
-      // 否则这些点会以未经补偿的坐标混入观测与地图。
+    const float raw_norm2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+    if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) ||
+        raw_norm2 <= g_blind2 || raw_norm2 >= g_maxrange2) {
+      ++rejected_range;
+      continue;
+    }
+
+    const double query_time = offset_times[idx];
+    if (!std::isfinite(query_time) || query_time < front_time ||
+        query_time > back_time ||
+        std::fabs(query_time - start_time) > max_point_time_skew) {
+      // 同时拒绝早于首个 IMU 状态的点。tau<0 的二次项同样会把坐标放大；
+      // 1214 的 1e17 m 异常点即对应 reset 后时间基准不一致的边界。
+      ++rejected_time;
       continue;
     }
 
@@ -1213,10 +1281,16 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     pt_full.intensity = pt.intensity;
 
     // Advance j while next interval starts before query_time
-    while (j + 1 < M - 1 && interval_cache[j + 1].time_start < query_time) ++j;
+    while (j + 1 < M - 1 && interval_cache[j + 1].time_start <= query_time) ++j;
 
     const auto& ic = interval_cache[j];
     const double tau = query_time - ic.time_start;
+    if (!ic.valid || !std::isfinite(tau) || tau < -1e-6 ||
+        (ic.time_end > ic.time_start && tau > ic.time_end - ic.time_start + 1e-6)) {
+      --write_idx;  // 回收本点槽位，后续有效点前移覆盖
+      ++rejected_time;
+      continue;
+    }
 
     // 2nd-order Exp(omega*tau) approximation.
     const float px = pt.x, py = pt.y, pz = pt.z;
@@ -1240,8 +1314,14 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     pt_full.x = rx + ic.t_base[0] + ic.v_base[0]*tau_f + ic.acc_base[0]*tau2_f;
     pt_full.y = ry + ic.t_base[1] + ic.v_base[1]*tau_f + ic.acc_base[1]*tau2_f;
     pt_full.z = rz + ic.t_base[2] + ic.v_base[2]*tau_f + ic.acc_base[2]*tau2_f;
+    if (!std::isfinite(pt_full.x) || !std::isfinite(pt_full.y) || !std::isfinite(pt_full.z)) {
+      // 上面已递增 write_idx；用后续有效点覆盖该槽位即可。
+      --write_idx;
+      ++rejected_result;
+    }
   }
   out_pc->resize(write_idx);
+  log_rejections();
 }
 
 
@@ -1363,6 +1443,7 @@ void SuperLIO::ApplyDeltaCorrection() {
       pt.y = dR(1,0)*px + dR(1,1)*py + dR(1,2)*pz + dp[1];
       pt.z = dR(2,0)*px + dR(2,1)*py + dR(2,2)*pz + dp[2];
     }
+    removeInvalidPoints(*scan_undistort_full_, true);
   }
 
   // Apply to downsampled cloud (subset of full cloud, corrected independently)
@@ -1373,6 +1454,7 @@ void SuperLIO::ApplyDeltaCorrection() {
       pt.y = dR(1,0)*px + dR(1,1)*py + dR(1,2)*pz + dp[1];
       pt.z = dR(2,0)*px + dR(2,1)*py + dR(2,2)*pz + dp[2];
     }
+    removeInvalidPoints(*ds_undistort_, true);
   }
 
   // Re-sync points_body_v3_ for UpdateMap() consistency
