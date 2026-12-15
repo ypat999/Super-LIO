@@ -1237,18 +1237,6 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
   // 点时间只允许落在本次扫描对应的 IMU 覆盖区间。正常 Livox 帧内 offset
   // 约 0~0.1 s；若时间戳/reset 基准相差整个 ROS 纪元，绝不能外推。
   const double max_point_time_skew = std::max(1.0, back_time - front_time + 0.25);
-  size_t rejected_time = 0;
-  size_t rejected_range = 0;
-  size_t rejected_result = 0;
-  auto log_rejections = [&]() {
-    if (rejected_time + rejected_range + rejected_result == 0) return;
-    static long log_count = 0;
-    if (++log_count % 20 == 1) {
-      LOG(WARNING) << "[Undistort] 剔除无有效 IMU 覆盖/超量程/非法结果点: time="
-                   << rejected_time << " range=" << rejected_range
-                   << " result=" << rejected_result << "（第 " << log_count << " 次）";
-    }
-  };
   std::vector<double> offset_times(ptsize);
   for (size_t i = 0; i < ptsize; ++i) {
     offset_times[i] = start_time + raw_pc->points[i].offset_time;
@@ -1263,7 +1251,6 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     const float raw_norm2 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
     if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z) ||
         raw_norm2 <= g_blind2 || raw_norm2 >= g_maxrange2) {
-      ++rejected_range;
       continue;
     }
 
@@ -1273,7 +1260,6 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
         std::fabs(query_time - start_time) > max_point_time_skew) {
       // 同时拒绝早于首个 IMU 状态的点。tau<0 的二次项同样会把坐标放大；
       // 1214 的 1e17 m 异常点即对应 reset 后时间基准不一致的边界。
-      ++rejected_time;
       continue;
     }
 
@@ -1288,7 +1274,6 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     if (!ic.valid || !std::isfinite(tau) || tau < -1e-6 ||
         (ic.time_end > ic.time_start && tau > ic.time_end - ic.time_start + 1e-6)) {
       --write_idx;  // 回收本点槽位，后续有效点前移覆盖
-      ++rejected_time;
       continue;
     }
 
@@ -1317,11 +1302,9 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     if (!std::isfinite(pt_full.x) || !std::isfinite(pt_full.y) || !std::isfinite(pt_full.z)) {
       // 上面已递增 write_idx；用后续有效点覆盖该槽位即可。
       --write_idx;
-      ++rejected_result;
     }
   }
   out_pc->resize(write_idx);
-  log_rejections();
 }
 
 
