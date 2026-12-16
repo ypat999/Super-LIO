@@ -79,6 +79,7 @@ namespace LI2Sup{
   extern double g_lidar_time_offset;
 
   extern BASIC::SE3 g_lidar_imu;      // lidar in imu frame
+  extern bool g_apply_lidar_imu_extrinsic;
   extern BASIC::SE3 g_odom_robo;      // lidar in robot frame
   extern BASIC::M3  g_lidar_robo_yaw; // lidar in robot frame rotation only yaw
 
@@ -106,7 +107,12 @@ namespace LI2Sup{
   extern bool g_kf_freeze_gravity;   // true: 冻结重力方向（不把 dx 加到 g 上）
   extern int g_ref_gravity_axis;   // 0: +X, 1: +Y, 2: -Z (default)
   extern double g_kf_quit_eps;
-  extern bool g_kf_dynamic_start;  // true: 开机即运动，跳过静态零偏标定（bg0 取 0）
+  extern bool g_kf_dynamic_start;  // true: 强制跳过静态零偏标定（bg0 取 0）
+  extern int g_kf_init_imu_samples;  // 初始化累计的固定前 N 个 IMU 样本
+  extern double g_kf_init_gyro_mean_max;  // 均值运动门限（rad/s），仅在 motion_zero_bg_en=true 时影响 bg0
+  extern bool g_kf_init_motion_zero_bg_en;  // true: 均值超门限时 bg0=0；false: 保留官方均值零偏
+  extern bool g_kf_init_bg_override_en;  // 诊断 A/B：强制初始陀螺零偏，不改变在线 ESKF
+  extern BASIC::V3 g_kf_init_bg_override;
 
   /// submaps
   extern double g_submap_resolution;
@@ -196,6 +202,9 @@ namespace LI2Sup{
   extern double g_thresh_motion_k;
   /// 2.E 按点时刻分配 ΔT：ApplyDeltaCorrection 用帧内 3 段插值代替整帧刚性修正
   extern bool   g_delta_interp_en;
+  extern bool   g_delta_correction_en;
+  extern bool   g_deskew_slerp_en;
+  extern bool   g_deskew_keep_uncovered;
 
   /// ===== 退化检测 + 参数自适应（源自 ros2 分支 degeneracy detection，默认全关 = 原行为）=====
   /// 对观测信息矩阵 HTVH 做特征分解，判定是否存在退化方向（只检测 + 记录，不改行为）

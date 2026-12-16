@@ -2,6 +2,8 @@
 #include "lio/params.h"
 
 #include <Eigen/Eigenvalues>
+#include <cstdlib>
+#include <iomanip>
 
 #include <glog/logging.h>
 
@@ -15,19 +17,46 @@ namespace LI2Sup{
 /// [3] Proportional Derivative (PD) Control on the Euclidean Group.  A_matrix
 /// [1] = [2] <===> [3]
 static inline M3d RightJacobianSO3(const V3& ang_vel, const scalar& dt){
-  V3d ang_vel_d = ang_vel.template cast<double>();
-  scalar ang_vel_norm = ang_vel_d.norm();
-  if (ang_vel_norm < 1e-8){   /// noise? too small
-    return M3d::Identity();
-  }else{
-    V3d r_axis = ang_vel_d / ang_vel_norm;
-    double r_ang = ang_vel_norm * dt;
+  static const bool use_legacy = std::getenv("LIO_LEGACY_SO3_JACOBIAN") != nullptr;
+  const V3d w = ang_vel.template cast<double>();
+  const double dt_d = static_cast<double>(dt);
+  if (use_legacy) {
+    const double ang_vel_norm = w.norm();
+    if (ang_vel_norm < 1e-8) return M3d::Identity();
+    const V3d r_axis = w / ang_vel_norm;
+    const double r_ang = ang_vel_norm * dt_d;
     M3d K;
     K << 0.0, -r_axis[2], r_axis[1], r_axis[2], 0.0, -r_axis[0], -r_axis[1], r_axis[0], 0.0;
-    double a = (1 - std::cos(r_ang)) / r_ang;
-    double b = 1 - std::sin(r_ang) / r_ang;
-    return M3d::Identity() - a * K + b * K * K;   // J_r(phi) = J_l(-phi)
+    const double a = (1 - std::cos(r_ang)) / r_ang;
+    const double b = 1 - std::sin(r_ang) / r_ang;
+    return M3d::Identity() - a * K + b * K * K;
   }
+
+  // 与官方 c13c5de 一致：直接由 phi=w*dt 构造，并对小角度做 Taylor 展开。
+  M3d Jr = M3d::Identity();
+  if (!w.allFinite() || !std::isfinite(dt_d)) return Jr;
+  const V3d phi = w * dt_d;
+  const double theta = phi.norm();
+  if (!std::isfinite(theta)) return Jr;
+  M3d K;
+  K << 0.0,     -phi.z(),  phi.y(),
+       phi.z(),  0.0,     -phi.x(),
+      -phi.y(),  phi.x(),  0.0;
+  const M3d K2 = K * K;
+  double A, B;
+  if (theta < 1e-6) {
+    const double theta2 = theta * theta;
+    const double theta4 = theta2 * theta2;
+    A = 0.5 - theta2 / 24.0 + theta4 / 720.0;
+    B = 1.0 / 6.0 - theta2 / 120.0 + theta4 / 5040.0;
+  } else {
+    const double theta2 = theta * theta;
+    const double theta3 = theta2 * theta;
+    A = (1.0 - std::cos(theta)) / theta2;
+    B = (theta - std::sin(theta)) / theta3;
+  }
+  Jr = M3d::Identity() - A * K + B * K2;
+  return Jr;
 }
 
 
@@ -97,12 +126,19 @@ void ESKF::SetMainState(const SysState& x) {
 /// 信任域回滚：撤销本次观测更新。状态与协方差都回到先验（否则协方差会被
 /// 一次被否决的观测错误地收紧，导致后续过于自信），并同步高频前向链。
 void ESKF::RollbackToState(const SysState& x, const COV& cov) {
+  const BASIC::V3 current_gravity = GetGravity();
+  RollbackToState(x, cov, current_gravity);
+}
+
+void ESKF::RollbackToState(const SysState& x, const COV& cov,
+                           const BASIC::V3& gravity) {
   std::lock_guard<std::recursive_mutex> lock(mtx_);
   R_ = x.R;
   p_ = x.p;
   v_ = x.v;
   bg_ = x.bg;
   ba_ = x.ba;
+  g_ = gravity;
   P_ = 0.5 * (cov + cov.transpose());
   // 只有高频前向链没有跑到本次观测时刻之后（process 线程基本跟得上）才重锚。
   // 滞后时 current_obs_time_ 远落后于 IMU 回调已推进到的 forward_time_，
@@ -338,6 +374,20 @@ bool ESKF::Predict(const IMUData& imu, double max_dt) {
   f_w.template block<3, 3>(12, 9) = M3::Identity() * dt;   // bg
 
   P_ = f_x * P_ * f_x.transpose() + f_w * Q_ * f_w.transpose();
+  static double diag_first_obs = -1.0;
+  if (diag_first_obs < 0.0 && current_obs_time_ > 0.0) diag_first_obs = current_obs_time_;
+  if (std::getenv("LIO_EARLY_STATE_DIAG") && current_obs_time_ == diag_first_obs) {
+    static int diag_predict_n = 0;
+    static double diag_predict_dt = 0.0;
+    ++diag_predict_n;
+    diag_predict_dt += dt;
+    if (diag_predict_n <= 3 || diag_predict_n % 20 == 0) {
+      LOG(INFO) << std::scientific << std::setprecision(12)
+                << "[EarlyPredict] n=" << diag_predict_n << " dt=" << dt
+                << " sum_dt=" << diag_predict_dt << " imu_t=" << imu.secs
+                << " last_imu_t=" << last_imu_time_ << " obs_t=" << current_obs_time_;
+    }
+  }
 
   global_acc_ = R_.R() * acc + g_;
   p_ = p_ + v_ * dt + 0.5 * global_acc_ * dt * dt;
@@ -370,7 +420,6 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
   V3  g_pred = g_;
 
   M18 P_pred = P_;
-  M18 Y_pred = P_pred.inverse();  // Pre-compute information matrix (one 18x18 inverse)
 
   M6 HTVH;
   V6 HTVr;
@@ -413,25 +462,30 @@ bool ESKF::UpdateObserve(ESKF::ObsFunc obs) {
     M18 HTRH = M18::Zero();
     HTRH.template block<6,6>(0,0) = HTVH;
 
-    // Information form update (single 18x18 inverse per iteration):
-    //   Yk = G_prior^{-T} * Y_pred * G_prior^{-1} + HTRH
-    //   Qk = Yk^{-1}
-    // G_prior is identity except top-left 3x3 = J_prior,
-    // so G_prior^{-1} is identity with top-left 3x3 = J_prior^{-1}.
-    M18 G_inv = M18::Identity();
-    G_inv.template block<3,3>(0,0) = J_prior.inverse();
-    M18 Yk = G_inv.transpose() * Y_pred * G_inv + HTRH;
+    // 与官方一致：直接在当前迭代先验 Pk 上叠加观测信息并求逆。
+    M18 Yk = Pk.inverse() + HTRH;
     Qk = Yk.inverse();
 
     V18 b = V18::Zero();
     b.template head<6>() = HTVr;
 
     K_x = Qk * HTRH;
-
-    // dx = K_h + (K_x - I) * dx_prior
     dx_ = Qk * b + (K_x - M18::Identity()) * dx_prior;
 
     Update();
+
+    if (std::getenv("LIO_EARLY_STATE_DIAG") && current_obs_time_ > 946685458.2 &&
+        current_obs_time_ < 946685460.0) {
+      LOG(INFO) << std::scientific << std::setprecision(12)
+                << "[EarlyDx] t=" << current_obs_time_ << " iter=" << iter
+                << " prior_p=" << dx_prior.segment<3>(3).transpose()
+                << " prior_v=" << dx_prior.segment<3>(6).transpose()
+                << " dx_p=" << dx_.segment<3>(3).transpose()
+                << " dx_v=" << dx_.segment<3>(6).transpose()
+                << " p=" << p_.transpose() << " v=" << v_.transpose()
+                << " Pp=" << P_pred(3,3) << " Pv=" << P_pred(6,6)
+                << " Qp=" << Qk(3,3) << " Qv=" << Qk(6,6);
+    }
 
     // 埋点：本帧实际迭代信息（不影响滤波）
     last_dx_inf_ = dx_.lpNorm<Eigen::Infinity>();

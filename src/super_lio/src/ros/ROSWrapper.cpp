@@ -334,6 +334,8 @@ void LoadParamFromRos(rclcpp::Node& node)
   }
   M3 __R(r_data.data());
   g_lidar_imu = SE3(__R, __t);
+  node.declare_parameter<bool>("lio.extrinsic.apply_lidar_imu", false);
+  node.get_parameter("lio.extrinsic.apply_lidar_imu", g_apply_lidar_imu_extrinsic);
 
   std::vector<double> extrinsic_odom_robo;
   node.declare_parameter<std::vector<double>>(
@@ -450,8 +452,30 @@ void LoadParamFromRos(rclcpp::Node& node)
   node.declare_parameter<bool>("lio.kf.dynamic_start", false);
   node.get_parameter("lio.kf.dynamic_start", g_kf_dynamic_start);
 
+  node.declare_parameter<int>("lio.kf.init_imu_samples", 60);
+  node.get_parameter("lio.kf.init_imu_samples", g_kf_init_imu_samples);
+
+  node.declare_parameter<double>("lio.kf.init_gyro_mean_max", 0.30);
+  node.get_parameter("lio.kf.init_gyro_mean_max", g_kf_init_gyro_mean_max);
+
+  node.declare_parameter<bool>("lio.kf.init_motion_zero_bg_en", false);
+  node.get_parameter("lio.kf.init_motion_zero_bg_en", g_kf_init_motion_zero_bg_en);
+
+  node.declare_parameter<bool>("lio.kf.init_bg_override_en", false);
+  node.get_parameter("lio.kf.init_bg_override_en", g_kf_init_bg_override_en);
+  std::vector<double> bg_override(3, 0.0);
+  node.declare_parameter<std::vector<double>>("lio.kf.init_bg_override", bg_override);
+  node.get_parameter("lio.kf.init_bg_override", bg_override);
+  if(bg_override.size() == 3){
+    g_kf_init_bg_override = V3(bg_override[0], bg_override[1], bg_override[2]);
+  }
+
   LOG(INFO) << GREEN << " ---> [Param] kf/dynamic_start: "
-            << (g_kf_dynamic_start ? "true (跳过静态零偏标定, bg0=0)" : "false") << RESET;
+            << (g_kf_dynamic_start ? "true (强制 bg0=0)" : "false") << RESET;
+  LOG(INFO) << GREEN << " ---> [Param] kf/init_imu_samples: "
+            << g_kf_init_imu_samples << RESET;
+  LOG(INFO) << GREEN << " ---> [Param] kf/init_gyro_mean_max: "
+            << g_kf_init_gyro_mean_max << " rad/s" << RESET;
 
   // observe
   node.declare_parameter<double>("lio.observe.plane_fit_threshold", 0.15);
@@ -496,6 +520,12 @@ void LoadParamFromRos(rclcpp::Node& node)
   node.get_parameter("lio.observe.thresh_motion_k", g_thresh_motion_k);
   node.declare_parameter<bool>("lio.observe.delta_interp_en", false);
   node.get_parameter("lio.observe.delta_interp_en", g_delta_interp_en);
+  node.declare_parameter<bool>("lio.observe.delta_correction_en", true);
+  node.get_parameter("lio.observe.delta_correction_en", g_delta_correction_en);
+  node.declare_parameter<bool>("lio.observe.deskew_slerp_en", false);
+  node.get_parameter("lio.observe.deskew_slerp_en", g_deskew_slerp_en);
+  node.declare_parameter<bool>("lio.observe.deskew_keep_uncovered", false);
+  node.get_parameter("lio.observe.deskew_keep_uncovered", g_deskew_keep_uncovered);
   LOG(INFO) << GREEN << " ---> [Param] observe/ground_weight: " << g_ground_weight
             << " obs_dist_k: " << g_obs_dist_k
             << " thresh_motion_k: " << g_thresh_motion_k
@@ -1021,6 +1051,7 @@ ROSWrapper::ROSWrapper(const rclcpp::NodeOptions& options)
         else if (name == "lio.shadow.w_min") g_shadow_w_min = p.as_double();
         else if (name == "lio.shadow.alpha") g_shadow_alpha = p.as_double();
         else if (name == "lio.shadow.max_dw") g_shadow_max_dw = p.as_double();
+        else if (name == "lio.kf.init_motion_zero_bg_en") g_kf_init_motion_zero_bg_en = p.as_bool();
         else if (name == "lio.sensor.enable_filter_offset") g_enable_filter_offset = p.as_bool();
         else if (name == "lio.sensor.enable_downsample") g_enable_downsample = p.as_bool();
         else if (name == "lio.sensor.voxel_fliter_size") g_voxel_fliter_size = p.as_double();
@@ -1374,6 +1405,7 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
   lidar_data.pc_full->reserve(ptsize + 1);
 
   double offset_time = 0.0;
+  double frame_end_offset = 0.0;
   // M.32 时延侧车修正量：每个点云只读一次原子量，避免逐点原子读开销。
   // 未开启标定/未锁定时恒为 0.0 ⇒ x + 0.0 逐位恒等，不改变任何计算结果。
   const double td_extra = g_lidar_time_offset_extra.load();
@@ -1386,13 +1418,16 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
       auto dis = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
       if(dis > g_blind2 && dis < g_maxrange2){
         if(g_intensity_filter_en && pt.reflectivity < g_intensity_min) continue;
-        offset_time = pt.offset_time * 1e-9;   // 帧尾基准不变
+        offset_time = pt.offset_time * 1e-9;
         const double pt_time = offset_time + g_lidar_time_offset + td_extra;
         lidar_data.pc_full->emplace_back(pt.x, pt.y, pt.z, pt.reflectivity, pt_time);
-        // filter_rate 抽稀：与原先 for(_i=offset; _i<ptsize; _i+=rate) 等价
+        // filter_rate 抽稀：与原先 for(_i=offset; _i<ptsize; _i+=rate) 等价。
+        // 原版 end_time 只由进入 pc 的最后一个有效抽样点决定；pc_full 遍历到的
+        // 其他点不能推进帧尾，否则首段 IMU dt 会相差若干点间隔。
         if(_i >= (std::size_t)g_filter_offset &&
            (_i - (std::size_t)g_filter_offset) % (std::size_t)g_filter_rate == 0){
           lidar_data.pc->emplace_back(pt.x, pt.y, pt.z, pt.reflectivity, pt_time);
+          frame_end_offset = offset_time;
         }
       }
     }
@@ -1404,8 +1439,23 @@ void ROSWrapper::livoxHandler(const livox_ros_driver2::msg::CustomMsg::SharedPtr
     g_filter_offset = (g_filter_osc & 1) ? (g_filter_rate - 1 - half) : half;
     g_filter_osc = (g_filter_osc + 1) % g_filter_rate;
   }
+  if (std::getenv("LIO_INPUT_DIAG")) {
+    static int input_diag_count = 0;
+    const double stamp_diag = stampToSec(msg->header.stamp);
+    if (input_diag_count < 5 || (stamp_diag > 946685482.5 && stamp_diag < 946685487.0)) {
+      double sum = 0.0, sum2 = 0.0;
+      for (const auto& p : *lidar_data.pc) {
+        sum += p.x + p.y + p.z + p.intensity + p.offset_time;
+        sum2 += p.x*p.x + p.y*p.y + p.z*p.z + p.offset_time*p.offset_time;
+      }
+      LOG(INFO) << std::scientific << std::setprecision(12)
+                << "[LidarInput] stamp=" << stamp_diag << " n=" << lidar_data.pc->size()
+                << " sum=" << sum << " sum2=" << sum2 << " end_off=" << frame_end_offset;
+    }
+    ++input_diag_count;
+  }
   lidar_data.start_time = stampToSec(msg->header.stamp);
-  lidar_data.end_time   = lidar_data.start_time + offset_time;
+  lidar_data.end_time   = lidar_data.start_time + frame_end_offset;
   lidar_data.frame_id = msg->header.frame_id;
   {
     std::lock_guard<std::mutex> lock(buffers_mutex_);
@@ -1981,7 +2031,12 @@ bool ROSWrapper::getBufferStats(size_t& lidar_n, size_t& imu_n,
 }
 
 
-void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega){
+void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega) {
+  pub_odom(state, body_omega, 0);
+}
+
+void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega,
+                          std::int64_t stamp_offset_ns){
   // /lio/odom 与 IMU 频率的 /lio/robo/odom 输出同一坐标系（base_link 本体），
   // 对激光修正后的 IMU 系后验施加 lio.extrinsic.odom_robo。
   // 这样 10Hz 的激光修正结果与 200Hz 的 IMU 推算结果可直接互换，不再差一个本体偏移。
@@ -1994,6 +2049,17 @@ void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega){
   odom.child_frame_id = "base_link";
 
   odom.header.stamp = toRosTime(state.timestamp);
+  if (stamp_offset_ns != 0) {
+    // Apply ordering offsets to the exact same integer header as the first
+    // revision. floor(state.timestamp*1e9) is not necessarily identical to
+    // toRosTime's (t-sec)*1e9 truncation at large sensor-wall timestamps.
+    std::int64_t t_ns =
+        static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL +
+        static_cast<std::int64_t>(odom.header.stamp.nanosec) + stamp_offset_ns;
+    odom.header.stamp.sec = static_cast<std::int32_t>(t_ns / 1000000000LL);
+    odom.header.stamp.nanosec = static_cast<std::uint32_t>(
+        t_ns - static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL);
+  }
   odom.pose.pose.position.x = robo_position[0];
   odom.pose.pose.position.y = robo_position[1];
   odom.pose.pose.position.z = robo_position[2];

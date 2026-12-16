@@ -521,21 +521,99 @@ void SuperLIO::process(){
 }
 
 
-bool SuperLIO::kf_init(){
-  static int imu_cout = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
+void SuperLIO::resetInitIMUAccumulator(){
+  init_imu_count_ = 0;
+  init_gyro_sum_.setZero();
+  init_acce_sum_.setZero();
+  init_gyro_sq_sum_.setZero();
+}
 
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
-  }
-
-  /// 100 Hz for 1 second.
-  if(imu_cout < 50){
+bool SuperLIO::accumulateInitIMU(const std::deque<IMUData>& imus, int target_samples){
+  if(target_samples <= 0){
+    LOG(ERROR) << RED << " ---> [InitIMU] invalid init_imu_samples="
+               << target_samples << RESET;
     return false;
   }
+  for(const auto& imu : imus){
+    if(init_imu_count_ >= target_samples) break;
+    ++init_imu_count_;
+    init_gyro_sum_ += imu.gyr;
+    init_acce_sum_ += imu.acc;
+    init_gyro_sq_sum_ += imu.gyr.cwiseProduct(imu.gyr);
+  }
+  return init_imu_count_ >= target_samples;
+}
+
+V3 SuperLIO::initGyroMean() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  return V3(init_gyro_sum_ / static_cast<scalar>(init_imu_count_));
+}
+
+V3 SuperLIO::initAccelMean() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  return V3(init_acce_sum_ / static_cast<scalar>(init_imu_count_));
+}
+
+V3 SuperLIO::initGyroStd() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  const double n = static_cast<double>(init_imu_count_);
+  const V3 mean = initGyroMean();
+  const V3 variance = (init_gyro_sq_sum_ / n) - mean.cwiseProduct(mean);
+  return variance.cwiseMax(V3::Zero()).cwiseSqrt();
+}
+
+V3 SuperLIO::selectInitialGyroBias(const V3& mean_gyro,
+                                   const V3& gyro_std) const {
+  const bool force_zero = g_kf_dynamic_start;
+  const bool motion_mean =
+      mean_gyro.norm() > g_kf_init_gyro_mean_max ||
+      std::abs(mean_gyro.z()) > g_kf_init_gyro_mean_max;
+  const bool motion_zero = g_kf_init_motion_zero_bg_en && motion_mean;
+  const V3 bg0 = g_kf_init_bg_override_en ? g_kf_init_bg_override
+                  : ((force_zero || motion_zero) ? V3::Zero() : mean_gyro);
+  const char* source = g_kf_init_bg_override_en ? "diagnostic-override"
+                        : force_zero ? "dynamic-start-zero"
+                                     : (motion_zero ? "motion-detected-zero"
+                                                    : "window-mean");
+  LOG(INFO) << GREEN << "      Init IMU Samples: " << init_imu_count_
+            << " (fixed target=" << g_kf_init_imu_samples << ")" << RESET;
+  LOG(INFO) << GREEN << "      Mean Gyro: [" << mean_gyro.transpose()
+            << "] rad/s" << RESET;
+  LOG(INFO) << GREEN << "      Gyro Std: [" << gyro_std.transpose()
+            << "] rad/s" << RESET;
+  LOG(INFO) << GREEN << "      Gyro Mean Gate: norm_max="
+            << g_kf_init_gyro_mean_max << " z_abs_max="
+            << g_kf_init_gyro_mean_max << " -> "
+            << (motion_mean ? "MOTION" : "PASS") << RESET;
+  LOG(INFO) << GREEN << "      Bg0 Source: " << source
+            << "  -> bg0 = [" << bg0.transpose() << "] rad/s" << RESET;
+  return bg0;
+}
+
+
+bool SuperLIO::kf_init(){
+  const int target_samples = std::max(1, g_kf_init_imu_samples);
+  // #region debug-point init-window: timestamps of each synchronized batch.
+  LOG(INFO) << "[InitBatchDiagnostic] lidar_end=" << measures_.lidar.end_time
+            << " imu_n=" << measures_.imu.size()
+            << " imu_first=" << (measures_.imu.empty() ? -1.0 : measures_.imu.front().secs)
+            << " imu_last=" << (measures_.imu.empty() ? -1.0 : measures_.imu.back().secs)
+            << " accumulated_before=" << init_imu_count_
+            << " target=" << target_samples;
+  // #endregion debug-point init-window
+  if(!accumulateInitIMU(measures_.imu, target_samples)){
+    return false;
+  }
+
+  const V3 mean_gyro = initGyroMean();
+  const V3 mean_acce = initAccelMean();
+  if(mean_acce.norm() < 1e-3){
+    LOG(ERROR) << RED << " ---> [InitIMU] near-zero acceleration norm="
+               << mean_acce.norm() << "; waiting for a new fixed window" << RESET;
+    resetInitIMUAccumulator();
+    return false;
+  }
+  const V3 gyro_std = initGyroStd();
 
   V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
   V3 ref_gravity;
@@ -550,7 +628,10 @@ bool SuperLIO::kf_init(){
   double yaw = atan2(n(1), n(0));
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: Gravity Alignment Results:" << RESET;
-  LOG(INFO) << GREEN << "      Mean Acceleration: [" << mean_acce.transpose() << "]" << RESET;
+  LOG(INFO) << GREEN << "      Mean Acceleration: [" << mean_acce.transpose()
+            << "]" << RESET;
+  LOG(INFO) << GREEN << "      Dynamic Start: "
+            << (g_kf_dynamic_start ? "true" : "false") << RESET;
   LOG(INFO) << GREEN << "      Gravity Norm: " << g_gravity_norm << RESET;
   LOG(INFO) << GREEN << "      Measured Gravity: [" << gravity.transpose() << "]" << RESET;
   LOG(INFO) << GREEN << "      Reference Gravity: [" << ref_gravity.transpose() << "]" << RESET;
@@ -575,14 +656,10 @@ bool SuperLIO::kf_init(){
 
   float imu_scale = g_gravity_norm / mean_acce.norm();
 
-  // dynamic_start=true：认定开头这段窗口不静止，跳过静态零偏标定 —— 不把
-  // mean_gyro 当 bg0（取 0，陀螺零偏交给 ESKF 在线估）。
-  // mean_acce 仍用于重力方向对齐与 imu_scale 归一：没有更好的来源，且去掉
-  // imu_scale 会让 g 单位的比力直接进积分，后果比零偏污染更严重。
-  const V3 bg0 = g_kf_dynamic_start ? V3::Zero() : mean_gyro;
-  LOG(INFO) << GREEN << "      Dynamic Start: "
-            << (g_kf_dynamic_start ? "true" : "false")
-            << "  -> bg0 = [" << bg0.transpose() << "] rad/s" << RESET;
+  // A large mean angular rate indicates that replay started during motion.
+  // In that case the average is not a gyro bias; leave bg0=0 for the ESKF.
+  // mean_acce is still the only source for gravity alignment and imu_scale.
+  const V3 bg0 = selectInitialGyroBias(mean_gyro, gyro_std);
 
   kf_->SetInitialConditions(options, bg0, V3::Zero(), imu_scale, ref_gravity);
   auto state = kf_->GetSysState();
@@ -594,6 +671,7 @@ bool SuperLIO::kf_init(){
   // SetInitialConditions 会把 P_ 重置为先验（ESKF.cpp:58-59）并把世界原点设在当前
   // imu/lidar 位置 —— 对下游而言 odom 世界系刚刚被重建，必须声明重置
   if(data_wrapper_){ data_wrapper_->notifyOdomReset("kf_init: filter re-initialized"); }
+  resetInitIMUAccumulator();
   return true;
 }
 
@@ -672,6 +750,9 @@ bool SuperLIO::loadFixedMap(){
 /// 核心处理：IMU 前向传播 + 点云去畸变 + ESKF 观测更新
 void SuperLIO::stateProcess(){
   frame_num_++;
+  // One-frame staged-output controls must never leak across skipped frames.
+  output_publish_odom_ = true;
+  output_odom_offset_ns_ = 0;
 
   // downsample_only mode: no deskew, no ESKF, no delta correction
   if(g_downsample_only){
@@ -1053,19 +1134,22 @@ void SuperLIO::DenseThread(){
       }
     }
 
-    // 2. delta correction：T_corrected vs T_pred 的修正应用到全量 body 点
-    const M3 dR = data.T_corrected.R_.transpose() * data.T_pred.R_;
-    const V3 dp = data.T_corrected.R_.transpose() * (data.T_pred.t_ - data.T_corrected.t_);
-    for (auto& pt : dense_body->points) {
-      const float px = pt.x, py = pt.y, pz = pt.z;
-      pt.x = dR(0,0)*px + dR(0,1)*py + dR(0,2)*pz + dp[0];
-      pt.y = dR(1,0)*px + dR(1,1)*py + dR(1,2)*pz + dp[1];
-      pt.z = dR(2,0)*px + dR(2,1)*py + dR(2,2)*pz + dp[2];
+    // 2. delta correction：与主 LIO 路径保持同一开关；关闭时 body 点不得二次改写。
+    if (g_delta_correction_en) {
+      const M3 dR = data.T_corrected.R_.transpose() * data.T_pred.R_;
+      const V3 dp = data.T_corrected.R_.transpose() * (data.T_pred.t_ - data.T_corrected.t_);
+      for (auto& pt : dense_body->points) {
+        const float px = pt.x, py = pt.y, pz = pt.z;
+        pt.x = dR(0,0)*px + dR(0,1)*py + dR(0,2)*pz + dp[0];
+        pt.y = dR(1,0)*px + dR(1,1)*py + dR(1,2)*pz + dp[1];
+        pt.z = dR(2,0)*px + dR(2,1)*py + dR(2,2)*pz + dp[2];
+      }
     }
 
     // 3. 发布 cloud_body_dense（机体系全量）
     // 单体化钩子：在话题发布前把同一份全量点云推给派生类（默认空实现，不影响原行为）
-    onDenseCloud(dense_body, data.timestamp, data.receive_time);
+    onDenseCloudPose(dense_body, data.timestamp, data.receive_time,
+                     data.T_corrected);
     data_wrapper_->pub_cloud_body_dense(dense_body, data.timestamp);
 
     // 4. 变换到 world（全量）——仅供 PCD 落盘，world 系全量不再对外发布话题
@@ -1517,6 +1601,10 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
                               std::vector<float>* out_offsets){
   const M3  R_inv = T_end.R_.transpose();
   const V3  T_end_t = T_end.t_;
+  const bool apply_lidar_imu = g_apply_lidar_imu_extrinsic;
+  const bool use_slerp = g_deskew_slerp_en;
+  const M3& R_LI = g_lidar_imu.R_;
+  const V3& t_LI = g_lidar_imu.t_;
 
   std::size_t ptsize = raw_pc->points.size();
   out_pc->resize(ptsize);
@@ -1527,9 +1615,16 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     for (size_t i = 0; i < ptsize; ++i) {
       const auto& pt = raw_pc->points[i];
       auto& pt_full = out_pc->points[i];
-      pt_full.x = pt.x;
-      pt_full.y = pt.y;
-      pt_full.z = pt.z;
+      if (apply_lidar_imu) {
+        const V3 p_imu = R_LI * V3(pt.x, pt.y, pt.z) + t_LI;
+        pt_full.x = p_imu.x();
+        pt_full.y = p_imu.y();
+        pt_full.z = p_imu.z();
+      } else {
+        pt_full.x = pt.x;
+        pt_full.y = pt.y;
+        pt_full.z = pt.z;
+      }
       pt_full.intensity = pt.intensity;
     }
     return;
@@ -1580,7 +1675,7 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     const auto& pt = raw_pc->points[idx];
 
     double query_time = offset_times[idx];
-    if (query_time > back_time) {
+    if (query_time > back_time && !g_deskew_keep_uncovered) {
       // 超出 IMU 覆盖范围，无法去畸变：剔除而不是原样透传，
       // 否则这些点会以未经补偿的坐标混入观测与地图。
       continue;
@@ -1588,6 +1683,15 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
 
     auto& pt_full = out_pc->points[write_idx++];
     pt_full.intensity = pt.intensity;
+    if (query_time > back_time) {
+      V3 p_raw(pt.x, pt.y, pt.z);
+      if (apply_lidar_imu) p_raw = R_LI * p_raw + t_LI;
+      pt_full.x = p_raw.x();
+      pt_full.y = p_raw.y();
+      pt_full.z = p_raw.z();
+      if (out_offsets) out_offsets->push_back(static_cast<float>(pt.offset_time));
+      continue;
+    }
     // 2.E：点时刻对齐输出（点类型无 offset_time 字段，用并列数组承载）
     if (out_offsets) out_offsets->push_back(static_cast<float>(pt.offset_time));
 
@@ -1598,7 +1702,34 @@ void SuperLIO::undistortCloud(const pcl::PointCloud<PointXTZIT>::Ptr& raw_pc,
     const double tau = query_time - ic.time_start;
 
     // 2nd-order Exp(omega*tau) approximation.
-    const float px = pt.x, py = pt.y, pz = pt.z;
+    V3 p_raw(pt.x, pt.y, pt.z);
+    if (apply_lidar_imu) p_raw = R_LI * p_raw + t_LI;
+    if (use_slerp) {
+      // 与原版一致：每个点独立查找区间，不能假设 raw point timestamp 单调。
+      const auto state_right = std::lower_bound(
+          propagate_states.begin() + 1, propagate_states.end(), query_time,
+          [](const DynamicState& state, double value) { return state.time < value; });
+      const auto state_left = state_right - 1;
+      const double state_dt = state_right->time - state_left->time;
+      const double state_tau = query_time - state_left->time;
+      if (state_dt > 0.0) {
+        const double alpha = state_tau / state_dt;
+        const M3 R_i = Eigen::Quaternion<scalar>(state_left->R)
+            .slerp(alpha, Eigen::Quaternion<scalar>(state_right->R)).toRotationMatrix();
+        const V3 p_i = state_left->p + state_left->v * state_tau
+                     + 0.5 * state_right->a * state_tau * state_tau;
+        const V3 corrected = R_inv * (R_i * p_raw + p_i - T_end_t);
+        pt_full.x = corrected.x();
+        pt_full.y = corrected.y();
+        pt_full.z = corrected.z();
+      } else {
+        pt_full.x = p_raw.x();
+        pt_full.y = p_raw.y();
+        pt_full.z = p_raw.z();
+      }
+      continue;
+    }
+    const float px = p_raw.x(), py = p_raw.y(), pz = p_raw.z();
     const float ox = ic.omega_body[0], oy = ic.omega_body[1], oz = ic.omega_body[2];
     const float tau_f = tau;
     const float htau2 = 0.5f * tau_f * tau_f;
@@ -2627,6 +2758,7 @@ void SuperLIO::checkPoseTrust(const SysState& sys_pred, const ESKF::COV& cov_pre
 /// corrected body frame, making them self-consistent with the corrected pose.
 /// Also updates points_body_v3_ so UpdateMap() uses the corrected points.
 void SuperLIO::ApplyDeltaCorrection() {
+  if (!g_delta_correction_en) return;
   // GICP 接管帧：点云仍是真实机体系，按修正后的位姿直接投放 world 才是正确几何。
   // 若再做 delta 修正，世界系位置反而会被"抵消"回 IMU 预测轨迹（见 T_pred=const 推导）。
   if (delta_passthrough_frame_) {
@@ -5125,6 +5257,11 @@ void SuperLIO::Output(){
 
   OutputData output_data;
   output_data.state = state;
+  output_data.publish_odom = output_publish_odom_;
+  output_data.odom_stamp_offset_ns = output_odom_offset_ns_;
+  // Consume the one-frame output controls; pure LIO always restores defaults.
+  output_publish_odom_ = true;
+  output_odom_offset_ns_ = 0;
   output_data.body_omega = kf_->GetDynamicState().w;
   output_data.lidar_receive_time = measures_.lidar.receive_time;
   output_data.is_undistort_only = g_lio_only_undistort || g_downsample_only;
@@ -5185,7 +5322,8 @@ void SuperLIO::Output(){
 
   {
     std::lock_guard<std::mutex> lock(output_mutex_);
-    if(output_queue_.size() > 5){
+    static const bool keep_output = std::getenv("LIO_KEEP_OUTPUT") != nullptr;
+    if (!keep_output && output_queue_.size() > 5) {
       output_queue_.pop();
     }
     output_queue_.push(std::move(output_data));
@@ -5214,9 +5352,12 @@ void SuperLIO::OutputThread(){
       output_queue_.pop();
     }
 
-    // odom is always published with state.timestamp (same as body/world cloud)
-    if (!data.is_undistort_only) {
-      data_wrapper_->pub_odom(data.state, data.body_omega);
+    // odom is normally published with state.timestamp. Staged visual commit may
+    // publish the first LIO revision from ExternalObserve and suppress or
+    // offset this second revision; clouds/hooks below are unaffected.
+    if (!data.is_undistort_only && data.publish_odom) {
+      data_wrapper_->pub_odom(data.state, data.body_omega,
+                               data.odom_stamp_offset_ns);
       // 端到端延迟：雷达接收 → odom 落盘。odom 始终发布，因此该指标在任何配置下可比；
       // 点云话题默认关闭（lio.output.map=false）时，用它作为管线延迟的等价口径。
       if (data.lidar_receive_time > 0.0) {

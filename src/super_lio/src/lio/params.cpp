@@ -53,6 +53,7 @@ namespace LI2Sup{
   double g_lidar_time_offset = 0.0;
 
   SE3 g_lidar_imu;
+  bool g_apply_lidar_imu_extrinsic = false;  // 诊断：恢复原版 LiDAR→IMU 点变换
   SE3 g_odom_robo;
   M3  g_lidar_robo_yaw;
 
@@ -74,7 +75,12 @@ namespace LI2Sup{
   bool g_kf_freeze_gravity = false;
   int g_ref_gravity_axis = 2;       // 0: +X, 1: +Y, 2: -Z (default)
   double g_kf_quit_eps;
-  bool g_kf_dynamic_start = false;  // 默认 false：保持原静态初始化行为
+  bool g_kf_dynamic_start = false;  // true: 强制 bg0=0；默认 false，保留初始化窗口均值
+  int g_kf_init_imu_samples = 60;  // 零偏/重力只使用前 N 个 IMU，避免整批长度随调度变化
+  double g_kf_init_gyro_mean_max = 0.30;  // 平均角速度模长/Z 轴门限，rad/s
+  bool g_kf_init_motion_zero_bg_en = false;  // 官方行为：始终使用初始化窗口均值；旧运动清零策略需显式开启
+  bool g_kf_init_bg_override_en = false;  // 仅诊断 A/B：强制 bg0
+  V3 g_kf_init_bg_override = V3::Zero();
 
   /// submap 
   double g_submap_resolution;
@@ -127,6 +133,9 @@ namespace LI2Sup{
   double g_obs_dist_k = 0.0;
   double g_thresh_motion_k = 0.0;
   bool   g_delta_interp_en = false;
+  bool   g_delta_correction_en = true;  // 默认保留当前行为；原版一致性实验可关闭
+  bool   g_deskew_slerp_en = false;     // 诊断：使用传播姿态 SLERP（原版）而非角速度二阶近似
+  bool   g_deskew_keep_uncovered = false;  // 诊断：IMU 覆盖外点保留为原始 body 点（原版）
 
   /// 退化检测 + 参数自适应（默认全关 = 原行为）
   bool   g_degeneracy_detect_en = false;

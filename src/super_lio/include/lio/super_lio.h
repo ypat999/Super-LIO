@@ -135,6 +135,10 @@ protected:
     bool has_world_pc = false;
     bool has_body_pc = false;
     bool is_undistort_only = false;
+    /// Per-frame odom output controls used by staged LIO/visual commit.
+    /// Clouds and onLioOutput always retain the original state timestamp.
+    bool publish_odom = true;
+    std::int64_t odom_stamp_offset_ns = 0;
     double lidar_receive_time = 0.0;
     std::string lidar_frame;
   };
@@ -165,6 +169,22 @@ protected:
   void stateProcess();
   virtual bool kf_init();
 
+  // Fixed-size initialization window. Only the first target IMU samples are
+  // accumulated; later samples in the same synchronized LiDAR batch must not
+  // change bg0/gravity merely because replay scheduling changed batch size.
+  void resetInitIMUAccumulator();
+  bool accumulateInitIMU(const std::deque<IMUData>& imus, int target_samples);
+  BASIC::V3 initGyroMean() const;
+  BASIC::V3 initAccelMean() const;
+  BASIC::V3 initGyroStd() const;
+  BASIC::V3 selectInitialGyroBias(const BASIC::V3& mean_gyro,
+                                  const BASIC::V3& gyro_std) const;
+
+  int init_imu_count_ = 0;
+  BASIC::V3 init_gyro_sum_ = BASIC::V3::Zero();
+  BASIC::V3 init_acce_sum_ = BASIC::V3::Zero();
+  BASIC::V3 init_gyro_sq_sum_ = BASIC::V3::Zero();
+
   // ===== 进程内输出钩子（纯加法，默认空实现；未覆写时纯 LIO 行为逐位不变）=====
   // 供单体化视觉支路（方案 A/B）在同进程直接接收 LIO 输出，取代 DDS 话题回环。
   /// 每帧输出线程取到 OutputData 后调用（位姿 + body/world 点云）。
@@ -176,6 +196,13 @@ protected:
     (void)cloud;
     (void)stamp;
     (void)receive_time;
+  }
+  /// Full dense cloud with the exact per-scan corrected pose used for world
+  /// transformation. Default forwards to the legacy three-argument hook.
+  virtual void onDenseCloudPose(const BASIC::CloudPtr& cloud, double stamp,
+                                double receive_time, const BASIC::SE3& T_wb) {
+    onDenseCloud(cloud, stamp, receive_time);
+    (void)T_wb;
   }
 
   virtual bool map_init();
@@ -208,6 +235,9 @@ protected:
   using KNNHeapType = KNNHeap<8, BASIC::V3>;
   StateFn state_fn_;
   ESKF::Ptr kf_;
+  // Accessed by the process thread and copied into OutputData at Output().
+  bool output_publish_odom_{true};
+  std::int64_t output_odom_offset_ns_{0};
   OctVoxMapType::Ptr ivox_;
   VoxelGridClosest<BASIC::PointType> voxel_grid_fliter_;
   ROSWrapper::Ptr data_wrapper_;
