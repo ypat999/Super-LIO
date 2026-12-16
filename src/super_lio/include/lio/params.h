@@ -106,7 +106,9 @@ namespace LI2Sup{
   extern bool g_kf_freeze_gravity;   // true: 冻结重力方向（不把 dx 加到 g 上）
   extern int g_ref_gravity_axis;   // 0: +X, 1: +Y, 2: -Z (default)
   extern double g_kf_quit_eps;
-  extern bool g_kf_dynamic_start;  // true: 开机即运动，跳过静态零偏标定（bg0 取 0）
+  extern bool g_kf_dynamic_start;  // true: 强制跳过静态零偏标定（bg0 取 0）
+  extern int g_kf_init_imu_samples;  // 初始化累计的固定前 N 个 IMU 样本
+  extern double g_kf_init_gyro_mean_max;  // 均值运动门限（rad/s），模长或 Z 轴超限则 bg0=0
 
   /// submaps
   extern double g_submap_resolution;

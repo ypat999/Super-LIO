@@ -80,6 +80,11 @@ public:
   void pauseProcessing();
   void resumeProcessing();
   bool isPaused() const;
+
+  /// Deterministic offline playback backpressure: wait until queued pose
+  /// outputs and full-cloud processing have finished. Does not alter state
+  /// estimation or the online bounded-queue policies.
+  bool drainOfflineOutputs(double timeout_s = 30.0);
   void resetIMUIntegration();
 
   /// 看门狗：由独立回调组的定时器 1Hz 调用，检测整条实时链路是否停摆。
@@ -91,6 +96,11 @@ public:
   /// 调用 eskf()->UpdateObserveFull(...) 写回约束。
   /// 未 override 时整条链路与纯 LIO 逐位一致。
   virtual void ExternalObserve() {}
+
+  /// Exactly once after ApplyDeltaCorrection() and before UpdateMap().
+  /// Default empty; B-Lite uses this single post-trust/post-delta point rather
+  /// than the two legacy ExternalObserve() calls.
+  virtual void PostDeltaExternalObserve() {}
 
   /// 迭代内 6 维位姿观测钩子。与 ExternalObserve 的“观测后再更新”不同，
   /// 这里返回的 H/r 会在同一次 ESKF 迭代中与 LiDAR 法方程相加，并且每轮都以
@@ -107,6 +117,22 @@ public:
 
   /// 供派生类/外部调用者访问滤波器；线程安全由 ESKF 内部递归锁保证。
   ESKF::Ptr eskf() const { return kf_; }
+
+  /// Monotonic epoch for the localization map. Incremented on explicit clear,
+  /// re-anchor and fixed-map replacement; ordinary point-map saving does not
+  /// increment it. Visual anchors must be discarded on a change.
+  std::uint64_t mapEpoch() const { return map_epoch_.load(); }
+
+  /// Read-only IMU propagation states for the current LiDAR scan interval.
+  const std::vector<DynamicState>& currentPropagationStates() const {
+    return propagate_states_;
+  }
+  double currentScanStartTime() const { return measures_.lidar.start_time; }
+  double currentScanEndTime() const { return measures_.lidar.end_time; }
+  int currentFrameNumber() const { return frame_num_; }
+  const BASIC::CloudPtr& currentUndistortedBodyCloud() const {
+    return scan_undistort_full_;
+  }
 
   /// 本帧观测信息矩阵的退化签名快照，供进程内派生类直接读取。
   /// 用途：视觉支路（方案 A/B）在单体内无需订阅 `/lio/degeneracy` 话题，
@@ -126,6 +152,24 @@ public:
   /// 线程安全地拷贝一份退化签名快照（写方在 Observe 线程，读方可跨线程）。
   DegeneracySnapshot degeneracySnapshot() const;
 
+  /// B2.5 diagnostics only: rebuild point-plane H^T W H at the current ESKF
+  /// pose using this frame's final fixed associations and Huber weights.
+  /// Layout is [right-body rotation, world translation], matching vision H.
+  struct LidarInformationSnapshot {
+    BASIC::M6d H{BASIC::M6d::Zero()};
+    BASIC::M6d last_iteration_H{BASIC::M6d::Zero()};
+    int points{0};
+    bool valid{false};
+    bool quality_weights_available{true};
+    bool fine_channel_enabled{false};
+    bool photometry_enabled{false};
+    bool degeneracy_truncation_enabled{false};
+    bool motion_direction_truncation_enabled{false};
+    bool information_gate_enabled{false};
+    bool ground_constraint_enabled{false};
+  };
+  LidarInformationSnapshot currentLidarInformation();
+
 protected:
   struct OutputData {
     NavState state;
@@ -135,6 +179,10 @@ protected:
     bool has_world_pc = false;
     bool has_body_pc = false;
     bool is_undistort_only = false;
+    /// Per-frame odom output controls used by staged LIO/visual commit.
+    /// Clouds and onLioOutput always retain the original state timestamp.
+    bool publish_odom = true;
+    std::int64_t odom_stamp_offset_ns = 0;
     double lidar_receive_time = 0.0;
     std::string lidar_frame;
   };
@@ -165,6 +213,22 @@ protected:
   void stateProcess();
   virtual bool kf_init();
 
+  // Fixed-size initialization window. Only the first target IMU samples are
+  // accumulated; later samples in the same synchronized LiDAR batch must not
+  // change bg0/gravity merely because replay scheduling changed batch size.
+  void resetInitIMUAccumulator();
+  bool accumulateInitIMU(const std::deque<IMUData>& imus, int target_samples);
+  BASIC::V3 initGyroMean() const;
+  BASIC::V3 initAccelMean() const;
+  BASIC::V3 initGyroStd() const;
+  BASIC::V3 selectInitialGyroBias(const BASIC::V3& mean_gyro,
+                                  const BASIC::V3& gyro_std) const;
+
+  int init_imu_count_ = 0;
+  BASIC::V3 init_gyro_sum_ = BASIC::V3::Zero();
+  BASIC::V3 init_acce_sum_ = BASIC::V3::Zero();
+  BASIC::V3 init_gyro_sq_sum_ = BASIC::V3::Zero();
+
   // ===== 进程内输出钩子（纯加法，默认空实现；未覆写时纯 LIO 行为逐位不变）=====
   // 供单体化视觉支路（方案 A/B）在同进程直接接收 LIO 输出，取代 DDS 话题回环。
   /// 每帧输出线程取到 OutputData 后调用（位姿 + body/world 点云）。
@@ -176,6 +240,13 @@ protected:
     (void)cloud;
     (void)stamp;
     (void)receive_time;
+  }
+  /// Full dense cloud with the exact per-scan corrected pose used for world
+  /// transformation. Default forwards to the legacy three-argument hook.
+  virtual void onDenseCloudPose(const BASIC::CloudPtr& cloud, double stamp,
+                                double receive_time, const BASIC::SE3& T_wb) {
+    onDenseCloud(cloud, stamp, receive_time);
+    (void)T_wb;
   }
 
   virtual bool map_init();
@@ -208,6 +279,9 @@ protected:
   using KNNHeapType = KNNHeap<8, BASIC::V3>;
   StateFn state_fn_;
   ESKF::Ptr kf_;
+  // Accessed by the process thread and copied into OutputData at Output().
+  bool output_publish_odom_{true};
+  std::int64_t output_odom_offset_ns_{0};
   OctVoxMapType::Ptr ivox_;
   VoxelGridClosest<BASIC::PointType> voxel_grid_fliter_;
   ROSWrapper::Ptr data_wrapper_;
@@ -218,6 +292,7 @@ protected:
   bool flg_first_scan_ = true;
   std::vector<DynamicState> propagate_states_;
   BASIC::SE3 T_predicted_end_;
+  std::atomic<std::uint64_t> map_epoch_{0};
 
   // ---- 关键帧光度直接法（方案 C）----
   std::mutex photo_mtx_;
@@ -568,6 +643,8 @@ protected:
   double obs_h_[36] = {0};    // 上一帧纯平面 H（行主序）
   double obs_sum_w_ = 0.0;    // Huber 后权重和
   int    obs_n_eff_ = 0;      // 有效平面点数
+  std::vector<float> obs_quality_weights_;  // first-iteration plane-quality weights
+  BASIC::M6d obs_last_raw_HTVH_{BASIC::M6d::Zero()};
 
   std::atomic<bool> paused_{false};
 };

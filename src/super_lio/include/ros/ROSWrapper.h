@@ -87,6 +87,8 @@ public:
   /// Deterministic offline bag feeding: invoke the same validation/conversion
   /// paths as the ROS subscriptions. The caller drives SuperLIO::process().
   void offlineFeedImu(const sensor_msgs::msg::Imu::SharedPtr& msg) { imuHandler(msg); }
+  void offlineFeedPointCloud2(
+      const sensor_msgs::msg::PointCloud2::SharedPtr& msg) { stdMsgHandler(msg); }
 #ifdef LIVOX_SUPPORT
   void offlineFeedLivoxCustom(
       const livox_ros_driver2::msg::CustomMsg::SharedPtr& msg) { livoxHandler(msg); }
@@ -123,6 +125,8 @@ public:
   }
 
   void pub_odom(const NavState&, const BASIC::V3& body_omega = BASIC::V3::Zero());
+  void pub_odom(const NavState&, const BASIC::V3& body_omega,
+                std::int64_t stamp_offset_ns);
   void pub_cloud_world(const BASIC::CloudPtr& pc, double time);
   void pub_cloud_world_undistort_only(const BASIC::CloudPtr& pc, double time, const std::string& lidar_frame);
   void pub_cloud_body(const BASIC::CloudPtr& pc, double time);

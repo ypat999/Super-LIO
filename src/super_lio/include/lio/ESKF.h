@@ -224,6 +224,11 @@ public:
   /// （fw_R_/fw_p_/fw_v_），但不动任何时间戳 —— 时间戳由 IMU 原始序列推进。
   void RollbackToState(const SysState& x, const COV& cov);
 
+  /// Same as above, but also restores gravity for external observations whose
+  /// 18-dimensional update may modify g. Existing two-parameter callers retain
+  /// their previous behavior.
+  void RollbackToState(const SysState& x, const COV& cov, const BASIC::V3& gravity);
+
   void SetCov(const COV& cov) {
     std::lock_guard<std::recursive_mutex> lock(mtx_);
     P_ = cov;

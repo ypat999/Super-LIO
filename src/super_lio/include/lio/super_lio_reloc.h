@@ -34,6 +34,7 @@ private:
 private:
   BASIC::CloudPtr init_obs_data_;
   bool flg_get_init_guess_ = false;
+  int reloc_init_frame_count_ = 0;
   BASIC::SE3 re_init_pose_;
 };
 

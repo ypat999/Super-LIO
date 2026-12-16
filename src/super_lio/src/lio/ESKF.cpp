@@ -97,12 +97,19 @@ void ESKF::SetMainState(const SysState& x) {
 /// 信任域回滚：撤销本次观测更新。状态与协方差都回到先验（否则协方差会被
 /// 一次被否决的观测错误地收紧，导致后续过于自信），并同步高频前向链。
 void ESKF::RollbackToState(const SysState& x, const COV& cov) {
+  const BASIC::V3 current_gravity = GetGravity();
+  RollbackToState(x, cov, current_gravity);
+}
+
+void ESKF::RollbackToState(const SysState& x, const COV& cov,
+                           const BASIC::V3& gravity) {
   std::lock_guard<std::recursive_mutex> lock(mtx_);
   R_ = x.R;
   p_ = x.p;
   v_ = x.v;
   bg_ = x.bg;
   ba_ = x.ba;
+  g_ = gravity;
   P_ = 0.5 * (cov + cov.transpose());
   // 只有高频前向链没有跑到本次观测时刻之后（process 线程基本跟得上）才重锚。
   // 滞后时 current_obs_time_ 远落后于 IMU 回调已推进到的 forward_time_，

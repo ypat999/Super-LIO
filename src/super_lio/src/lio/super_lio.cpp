@@ -521,21 +521,88 @@ void SuperLIO::process(){
 }
 
 
-bool SuperLIO::kf_init(){
-  static int imu_cout = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
+void SuperLIO::resetInitIMUAccumulator(){
+  init_imu_count_ = 0;
+  init_gyro_sum_.setZero();
+  init_acce_sum_.setZero();
+  init_gyro_sq_sum_.setZero();
+}
 
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
-  }
-
-  /// 100 Hz for 1 second.
-  if(imu_cout < 50){
+bool SuperLIO::accumulateInitIMU(const std::deque<IMUData>& imus, int target_samples){
+  if(target_samples <= 0){
+    LOG(ERROR) << RED << " ---> [InitIMU] invalid init_imu_samples="
+               << target_samples << RESET;
     return false;
   }
+  for(const auto& imu : imus){
+    if(init_imu_count_ >= target_samples) break;
+    ++init_imu_count_;
+    init_gyro_sum_ += imu.gyr;
+    init_acce_sum_ += imu.acc;
+    init_gyro_sq_sum_ += imu.gyr.cwiseProduct(imu.gyr);
+  }
+  return init_imu_count_ >= target_samples;
+}
+
+V3 SuperLIO::initGyroMean() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  return V3(init_gyro_sum_ / static_cast<scalar>(init_imu_count_));
+}
+
+V3 SuperLIO::initAccelMean() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  return V3(init_acce_sum_ / static_cast<scalar>(init_imu_count_));
+}
+
+V3 SuperLIO::initGyroStd() const {
+  if(init_imu_count_ <= 0) return V3::Zero();
+  const double n = static_cast<double>(init_imu_count_);
+  const V3 mean = initGyroMean();
+  const V3 variance = (init_gyro_sq_sum_ / n) - mean.cwiseProduct(mean);
+  return variance.cwiseMax(V3::Zero()).cwiseSqrt();
+}
+
+V3 SuperLIO::selectInitialGyroBias(const V3& mean_gyro,
+                                   const V3& gyro_std) const {
+  const bool force_zero = g_kf_dynamic_start;
+  const bool motion_mean =
+      mean_gyro.norm() > g_kf_init_gyro_mean_max ||
+      std::abs(mean_gyro.z()) > g_kf_init_gyro_mean_max;
+  const V3 bg0 = (force_zero || motion_mean) ? V3::Zero() : mean_gyro;
+  const char* source = force_zero ? "dynamic-start-zero"
+                                  : (motion_mean ? "motion-detected-zero"
+                                                 : "static-mean");
+  LOG(INFO) << GREEN << "      Init IMU Samples: " << init_imu_count_
+            << " (fixed target=" << g_kf_init_imu_samples << ")" << RESET;
+  LOG(INFO) << GREEN << "      Mean Gyro: [" << mean_gyro.transpose()
+            << "] rad/s" << RESET;
+  LOG(INFO) << GREEN << "      Gyro Std: [" << gyro_std.transpose()
+            << "] rad/s" << RESET;
+  LOG(INFO) << GREEN << "      Gyro Mean Gate: norm_max="
+            << g_kf_init_gyro_mean_max << " z_abs_max="
+            << g_kf_init_gyro_mean_max << " -> "
+            << (motion_mean ? "MOTION" : "PASS") << RESET;
+  LOG(INFO) << GREEN << "      Bg0 Source: " << source
+            << "  -> bg0 = [" << bg0.transpose() << "] rad/s" << RESET;
+  return bg0;
+}
+
+
+bool SuperLIO::kf_init(){
+  const int target_samples = std::max(1, g_kf_init_imu_samples);
+  if(!accumulateInitIMU(measures_.imu, target_samples)){
+    return false;
+  }
+
+  const V3 mean_gyro = initGyroMean();
+  const V3 mean_acce = initAccelMean();
+  if(mean_acce.norm() < 1e-3){
+    LOG(ERROR) << RED << " ---> [InitIMU] near-zero acceleration norm="
+               << mean_acce.norm() << "; waiting for a new fixed window" << RESET;
+    resetInitIMUAccumulator();
+    return false;
+  }
+  const V3 gyro_std = initGyroStd();
 
   V3 gravity = - mean_acce * g_gravity_norm / mean_acce.norm();
   V3 ref_gravity;
@@ -550,7 +617,10 @@ bool SuperLIO::kf_init(){
   double yaw = atan2(n(1), n(0));
 
   LOG(INFO) << GREEN << " ---> [SuperLIO]: Gravity Alignment Results:" << RESET;
-  LOG(INFO) << GREEN << "      Mean Acceleration: [" << mean_acce.transpose() << "]" << RESET;
+  LOG(INFO) << GREEN << "      Mean Acceleration: [" << mean_acce.transpose()
+            << "]" << RESET;
+  LOG(INFO) << GREEN << "      Dynamic Start: "
+            << (g_kf_dynamic_start ? "true" : "false") << RESET;
   LOG(INFO) << GREEN << "      Gravity Norm: " << g_gravity_norm << RESET;
   LOG(INFO) << GREEN << "      Measured Gravity: [" << gravity.transpose() << "]" << RESET;
   LOG(INFO) << GREEN << "      Reference Gravity: [" << ref_gravity.transpose() << "]" << RESET;
@@ -575,14 +645,10 @@ bool SuperLIO::kf_init(){
 
   float imu_scale = g_gravity_norm / mean_acce.norm();
 
-  // dynamic_start=true：认定开头这段窗口不静止，跳过静态零偏标定 —— 不把
-  // mean_gyro 当 bg0（取 0，陀螺零偏交给 ESKF 在线估）。
-  // mean_acce 仍用于重力方向对齐与 imu_scale 归一：没有更好的来源，且去掉
-  // imu_scale 会让 g 单位的比力直接进积分，后果比零偏污染更严重。
-  const V3 bg0 = g_kf_dynamic_start ? V3::Zero() : mean_gyro;
-  LOG(INFO) << GREEN << "      Dynamic Start: "
-            << (g_kf_dynamic_start ? "true" : "false")
-            << "  -> bg0 = [" << bg0.transpose() << "] rad/s" << RESET;
+  // A large mean angular rate indicates that replay started during motion.
+  // In that case the average is not a gyro bias; leave bg0=0 for the ESKF.
+  // mean_acce is still the only source for gravity alignment and imu_scale.
+  const V3 bg0 = selectInitialGyroBias(mean_gyro, gyro_std);
 
   kf_->SetInitialConditions(options, bg0, V3::Zero(), imu_scale, ref_gravity);
   auto state = kf_->GetSysState();
@@ -594,6 +660,7 @@ bool SuperLIO::kf_init(){
   // SetInitialConditions 会把 P_ 重置为先验（ESKF.cpp:58-59）并把世界原点设在当前
   // imu/lidar 位置 —— 对下游而言 odom 世界系刚刚被重建，必须声明重置
   if(data_wrapper_){ data_wrapper_->notifyOdomReset("kf_init: filter re-initialized"); }
+  resetInitIMUAccumulator();
   return true;
 }
 
@@ -645,6 +712,7 @@ bool SuperLIO::loadFixedMap(){
     pts.emplace_back(p.x, p.y, p.z);
   }
   ivox_->insert(pts);
+  ++map_epoch_;
 
   if(g_map_load_use_pose){
     const double d2r = M_PI / 180.0;
@@ -672,6 +740,9 @@ bool SuperLIO::loadFixedMap(){
 /// 核心处理：IMU 前向传播 + 点云去畸变 + ESKF 观测更新
 void SuperLIO::stateProcess(){
   frame_num_++;
+  // One-frame staged-output controls must never leak across skipped frames.
+  output_publish_odom_ = true;
+  output_odom_offset_ns_ = 0;
 
   // downsample_only mode: no deskew, no ESKF, no delta correction
   if(g_downsample_only){
@@ -799,13 +870,17 @@ void SuperLIO::stateProcess(){
 
     if(g_time_eva){
       time_record_.Evaluate([this]() { ApplyDeltaCorrection(); },"[DeltaCorrect]");
+    }else{
+      ApplyDeltaCorrection();
+    }
+    PostDeltaExternalObserve();
+    if(g_time_eva){
       if(map_write){
         time_record_.Evaluate([this]() { UpdateMap(true); },         "[UpdateMap]");
       }else{
         UpdateMap(false);   // 仍统计地图新点比例（漂移早期指标），只是不写图
       }
     }else{
-      ApplyDeltaCorrection();
       UpdateMap(map_write);
     }
     updateTrustedAnchor(map_write);
@@ -1065,7 +1140,8 @@ void SuperLIO::DenseThread(){
 
     // 3. 发布 cloud_body_dense（机体系全量）
     // 单体化钩子：在话题发布前把同一份全量点云推给派生类（默认空实现，不影响原行为）
-    onDenseCloud(dense_body, data.timestamp, data.receive_time);
+    onDenseCloudPose(dense_body, data.timestamp, data.receive_time,
+                     data.T_corrected);
     data_wrapper_->pub_cloud_body_dense(dense_body, data.timestamp);
 
     // 4. 变换到 world（全量）——仅供 PCD 落盘，world 系全量不再对外发布话题
@@ -1768,6 +1844,7 @@ void SuperLIO::checkPoseTrust(const SysState& sys_pred, const ESKF::COV& cov_pre
     rollback_damped(sys_pred, cov_pred);
     const BASIC::SE3 T_keep = kf_->GetSE3();
     if(ivox_) ivox_->clear();
+    ++map_epoch_;
     anchor_committed_.clear();
     anchor_pending_.clear();
     {
@@ -2039,6 +2116,7 @@ void SuperLIO::checkPoseTrust(const SysState& sys_pred, const ESKF::COV& cov_pre
         }
         const BASIC::SE3 T_keep = kf_->GetSE3();
         if(ivox_) ivox_->clear();
+        ++map_epoch_;
         anchor_committed_.clear();
         anchor_pending_.clear();
         {
@@ -3698,6 +3776,7 @@ void SuperLIO::Observe(){
 
     iter_num++;
   });
+  obs_last_raw_HTVH_ = last_HTVH;
 
   // M.32 时延侧车结算：本帧观测已收敛，用首轮累加的 (Σc², Σc·r) 更新估计。
   // 放在退化检测之前不影响任何既有逻辑（只读本帧累加量，不写滤波状态）。
@@ -3787,6 +3866,7 @@ void SuperLIO::Observe(){
   // 供 Trust 判据使用：本帧有效平面残差点数。n_effect==0 时"修正量为 0"只是
   // 因为没有任何约束参与，不能当成收敛（drone bag 275 s 后即因此假收敛退出 LOST）。
   last_n_effect_ = n_effect;
+  obs_quality_weights_.assign(_w_quality.begin(), _w_quality.end());
 
   if (g_degeneracy_detect_en) {
     static auto last_degen_log = std::chrono::steady_clock::now();
@@ -4899,6 +4979,7 @@ bool SuperLIO::tryGicpRelocalize(const SysState& sys_pred, const ESKF::COV& cov_
           s_anchor.v.setZero();
           kf_->RollbackToState(s_anchor, cov_pred);
           if (ivox_) ivox_->clear();
+          ++map_epoch_;
           anchor_committed_.clear();
           anchor_last_log_t_ = -1.0;
           gicp_seed_valid_ = false;
@@ -5125,6 +5206,11 @@ void SuperLIO::Output(){
 
   OutputData output_data;
   output_data.state = state;
+  output_data.publish_odom = output_publish_odom_;
+  output_data.odom_stamp_offset_ns = output_odom_offset_ns_;
+  // Consume the one-frame output controls; pure LIO always restores defaults.
+  output_publish_odom_ = true;
+  output_odom_offset_ns_ = 0;
   output_data.body_omega = kf_->GetDynamicState().w;
   output_data.lidar_receive_time = measures_.lidar.receive_time;
   output_data.is_undistort_only = g_lio_only_undistort || g_downsample_only;
@@ -5214,9 +5300,12 @@ void SuperLIO::OutputThread(){
       output_queue_.pop();
     }
 
-    // odom is always published with state.timestamp (same as body/world cloud)
-    if (!data.is_undistort_only) {
-      data_wrapper_->pub_odom(data.state, data.body_omega);
+    // odom is normally published with state.timestamp. Staged visual commit may
+    // publish the first LIO revision from ExternalObserve and suppress or
+    // offset this second revision; clouds/hooks below are unaffected.
+    if (!data.is_undistort_only && data.publish_odom) {
+      data_wrapper_->pub_odom(data.state, data.body_omega,
+                               data.odom_stamp_offset_ns);
       // 端到端延迟：雷达接收 → odom 落盘。odom 始终发布，因此该指标在任何配置下可比；
       // 点云话题默认关闭（lio.output.map=false）时，用它作为管线延迟的等价口径。
       if (data.lidar_receive_time > 0.0) {
@@ -5260,6 +5349,83 @@ void SuperLIO::OutputThread(){
 SuperLIO::DegeneracySnapshot SuperLIO::degeneracySnapshot() const {
   std::lock_guard<std::mutex> lk(snapshot_mutex_);
   return snapshot_;
+}
+
+SuperLIO::LidarInformationSnapshot SuperLIO::currentLidarInformation() {
+  LidarInformationSnapshot out;
+  out.last_iteration_H = obs_last_raw_HTVH_;
+  out.quality_weights_available = !g_normal_weight_en ||
+      obs_quality_weights_.size() == points_body_v3_.size();
+  out.fine_channel_enabled = g_fine_channel_en;
+  out.photometry_enabled = g_photo_en;
+  out.degeneracy_truncation_enabled = g_degeneracy_truncate_en;
+  out.motion_direction_truncation_enabled = g_degen_motion_dir_en;
+  out.information_gate_enabled = g_info_gate_en;
+  out.ground_constraint_enabled = g_ground_weight > 0.0;
+  if (points_body_v3_.empty() ||
+      points_body_v3_.size() > kMaxEffectPoints ||
+      abcd_vec_.size() < points_body_v3_.size()) {
+    return out;
+  }
+
+  const SE3 pose = kf_->GetSE3();
+  const M3d R_transpose = pose.R_.transpose().cast<double>();
+  const size_t ptsize = points_body_v3_.size();
+  for (size_t idx = 0; idx < ptsize; ++idx) {
+    // effect_mask_ is the final iteration's accepted point-plane association.
+    if (!effect_mask_[idx]) continue;
+    const V3& point_body = points_body_v3_[idx];
+    const V3 point_world = pose * point_body;
+    const auto& abcd = abcd_vec_[idx];
+    scalar error = 0;
+    const float length = point_body.norm();
+    if (!compute_error(abcd, point_world, length, error)) continue;
+
+    const V3d normvec(abcd[0], abcd[1], abcd[2]);
+    const V3d nb = R_transpose * normvec;
+    const V3d p_body = point_body.cast<double>();
+    V6d J;
+    J.head<3>() = p_body.cross(nb);
+    J.tail<3>() = normvec;
+
+    const double abs_error = std::abs(static_cast<double>(error));
+    float huber_delta = g_huber_delta_base +
+                        g_huber_delta_scale * length;
+    if (g_thresh_motion_k > 0.0) {
+      huber_delta *= static_cast<float>(1.0 + g_thresh_motion_k * frame_omega_);
+    }
+    double w = (abs_error <= huber_delta)
+        ? static_cast<double>(g_obs_weight)
+        : static_cast<double>(g_obs_weight) * huber_delta / abs_error;
+    if (g_normal_weight_en) {
+      if (idx >= obs_quality_weights_.size()) continue;
+      w *= static_cast<double>(obs_quality_weights_[idx]);
+    }
+    if (g_obs_dist_k > 0.0) {
+      const double kr = g_obs_dist_k * static_cast<double>(length);
+      w *= 1.0 / (1.0 + kr * kr);
+    }
+    if (g_beam_err > 0.0) {
+      const double r = static_cast<double>(length);
+      const double s2 = g_dept_err * g_dept_err +
+                        g_beam_err * g_beam_err * r * r;
+      const double s2_ref = g_dept_err * g_dept_err +
+                            g_beam_err * g_beam_err * kBeamRefDist * kBeamRefDist;
+      const double rv = idx < resid_var_vec_.size() ? resid_var_vec_[idx] : 0.0;
+      w *= s2_ref / (s2 + rv);
+    }
+    out.H.noalias() += J * w * J.transpose();
+    ++out.points;
+  }
+  if (g_obs_rot_weight > 0.0 &&
+      std::abs(g_obs_rot_weight - 1.0) > 1e-6) {
+    const double s = std::sqrt(g_obs_rot_weight);
+    V6d scale = V6d::Ones();
+    scale.head<3>().setConstant(s);
+    out.H = scale.asDiagonal() * out.H * scale.asDiagonal();
+  }
+  out.valid = out.quality_weights_available;
+  return out;
 }
 
 void SuperLIO::printTimeRecord(){
@@ -5384,6 +5550,32 @@ void SuperLIO::resumeProcessing(){
 
 bool SuperLIO::isPaused() const {
   return paused_.load();
+}
+
+
+bool SuperLIO::drainOfflineOutputs(double timeout_s) {
+  const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(std::max(0.0, timeout_s)));
+  for (;;) {
+    bool output_empty = false;
+    {
+      std::lock_guard<std::mutex> lock(output_mutex_);
+      output_empty = output_queue_.empty();
+    }
+    bool dense_idle = false;
+    {
+      std::lock_guard<std::mutex> lock(dense_mutex_);
+      dense_idle = dense_queue_.empty() && !dense_busy_;
+    }
+    if (output_empty && dense_idle) return true;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      LOG(ERROR) << "[OfflineDrain] timeout output_empty=" << output_empty
+                 << " dense_idle=" << dense_idle;
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
 }
 
 

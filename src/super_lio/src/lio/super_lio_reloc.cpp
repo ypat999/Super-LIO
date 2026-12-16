@@ -1,6 +1,7 @@
 
 #include "lio/super_lio_reloc.h"
 
+#include <algorithm>
 #include <sys/resource.h>
 
 #include <pcl/registration/icp.h>
@@ -146,18 +147,12 @@ bool SuperLIOReLoc::map_init(){
 
 bool SuperLIOReLoc::kf_init(){
   const int need_init_frames = 10;
-  static int imu_cout = 0;
-  static int init_frame_count = 0;
-  static V3 mean_gyro = V3::Zero();
-  static V3 mean_acce = V3::Zero();
 
   /// get init guess from ROS topic.
   if(flg_get_init_guess_){
-    imu_cout = 0;
-    init_frame_count = 0;
+    resetInitIMUAccumulator();
+    reloc_init_frame_count_ = 0;
     init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
     flg_get_init_guess_ = false;
     return false;
   }
@@ -173,24 +168,31 @@ bool SuperLIOReLoc::kf_init(){
     point_cloud_pcl->points.push_back(point);
   }
 
-  if(init_frame_count < need_init_frames){
+  if(reloc_init_frame_count_ < need_init_frames){
     *init_obs_data_ += *point_cloud_pcl;
   }
-  init_frame_count++;
+  ++reloc_init_frame_count_;
 
-  for(auto& imu: measures_.imu){
-    imu_cout ++;
-    mean_gyro += (imu.gyr - mean_gyro) / imu_cout;
-    mean_acce += (imu.acc - mean_acce) / imu_cout;
-  }
-
-  if(imu_cout < 20){
+  const int target_samples = std::max(1, g_kf_init_imu_samples);
+  if(!accumulateInitIMU(measures_.imu, target_samples)){
     return false;
   }
 
-  if(init_frame_count < need_init_frames){
+  if(reloc_init_frame_count_ < need_init_frames){
     return false;
   }
+
+  const V3 mean_gyro = initGyroMean();
+  const V3 mean_acce = initAccelMean();
+  if(mean_acce.norm() < 1e-3){
+    LOG(ERROR) << RED << " ---> [RelocInitIMU] near-zero acceleration norm="
+               << mean_acce.norm() << "; resetting fixed window" << RESET;
+    resetInitIMUAccumulator();
+    reloc_init_frame_count_ = 0;
+    init_obs_data_->clear();
+    return false;
+  }
+  const V3 gyro_std = initGyroStd();
 
   LOG(INFO) << YELLOW << " ---> INIT start... obs_data size: " << init_obs_data_->size() << " target size: " << point_map_->size() << RESET;
 
@@ -239,11 +241,9 @@ bool SuperLIOReLoc::kf_init(){
   // if (icp.hasConverged() == false)
   {
     /// reset init state.
-    imu_cout = 0;
-    init_frame_count = 0;
+    resetInitIMUAccumulator();
+    reloc_init_frame_count_ = 0;
     init_obs_data_->clear();
-    mean_gyro = V3::Zero();
-    mean_acce = V3::Zero();
     LOG(INFO) << RED << " ---> Global ICP Converged Fail! FitnessScore: " << icp.getFitnessScore() << RESET;
     return false;
   } else{
@@ -266,7 +266,8 @@ bool SuperLIOReLoc::kf_init(){
   options.gravity_sigma_ = g_gravity_sigma;
 
   float imu_scale = g_gravity_norm / mean_acce.norm();
-  kf_->SetInitialConditions(options, mean_gyro, V3::Zero(), imu_scale, ref_gravity);
+  const V3 bg0 = selectInitialGyroBias(mean_gyro, gyro_std);
+  kf_->SetInitialConditions(options, bg0, V3::Zero(), imu_scale, ref_gravity);
   auto state = kf_->GetSysState();
   /// The horizontal initial state of the imu in the robot coordinate system.
   state.R = SO3(init_guess_T.block<3, 3>(0, 0));
@@ -286,6 +287,8 @@ bool SuperLIOReLoc::kf_init(){
     init_obs_data_ = nullptr;
     data_wrapper_->set_initial_data(re_init_pose_, flg_get_init_guess_, true);
   }
+  resetInitIMUAccumulator();
+  reloc_init_frame_count_ = 0;
 
   return true;
 }

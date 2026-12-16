@@ -450,8 +450,18 @@ void LoadParamFromRos(rclcpp::Node& node)
   node.declare_parameter<bool>("lio.kf.dynamic_start", false);
   node.get_parameter("lio.kf.dynamic_start", g_kf_dynamic_start);
 
+  node.declare_parameter<int>("lio.kf.init_imu_samples", 60);
+  node.get_parameter("lio.kf.init_imu_samples", g_kf_init_imu_samples);
+
+  node.declare_parameter<double>("lio.kf.init_gyro_mean_max", 0.30);
+  node.get_parameter("lio.kf.init_gyro_mean_max", g_kf_init_gyro_mean_max);
+
   LOG(INFO) << GREEN << " ---> [Param] kf/dynamic_start: "
-            << (g_kf_dynamic_start ? "true (跳过静态零偏标定, bg0=0)" : "false") << RESET;
+            << (g_kf_dynamic_start ? "true (强制 bg0=0)" : "false") << RESET;
+  LOG(INFO) << GREEN << " ---> [Param] kf/init_imu_samples: "
+            << g_kf_init_imu_samples << RESET;
+  LOG(INFO) << GREEN << " ---> [Param] kf/init_gyro_mean_max: "
+            << g_kf_init_gyro_mean_max << " rad/s" << RESET;
 
   // observe
   node.declare_parameter<double>("lio.observe.plane_fit_threshold", 0.15);
@@ -1981,7 +1991,12 @@ bool ROSWrapper::getBufferStats(size_t& lidar_n, size_t& imu_n,
 }
 
 
-void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega){
+void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega) {
+  pub_odom(state, body_omega, 0);
+}
+
+void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega,
+                          std::int64_t stamp_offset_ns){
   // /lio/odom 与 IMU 频率的 /lio/robo/odom 输出同一坐标系（base_link 本体），
   // 对激光修正后的 IMU 系后验施加 lio.extrinsic.odom_robo。
   // 这样 10Hz 的激光修正结果与 200Hz 的 IMU 推算结果可直接互换，不再差一个本体偏移。
@@ -1994,6 +2009,17 @@ void ROSWrapper::pub_odom(const NavState& state, const V3& body_omega){
   odom.child_frame_id = "base_link";
 
   odom.header.stamp = toRosTime(state.timestamp);
+  if (stamp_offset_ns != 0) {
+    // Apply ordering offsets to the exact same integer header as the first
+    // revision. floor(state.timestamp*1e9) is not necessarily identical to
+    // toRosTime's (t-sec)*1e9 truncation at large sensor-wall timestamps.
+    std::int64_t t_ns =
+        static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL +
+        static_cast<std::int64_t>(odom.header.stamp.nanosec) + stamp_offset_ns;
+    odom.header.stamp.sec = static_cast<std::int32_t>(t_ns / 1000000000LL);
+    odom.header.stamp.nanosec = static_cast<std::uint32_t>(
+        t_ns - static_cast<std::int64_t>(odom.header.stamp.sec) * 1000000000LL);
+  }
   odom.pose.pose.position.x = robo_position[0];
   odom.pose.pose.position.y = robo_position[1];
   odom.pose.pose.position.z = robo_position[2];

@@ -74,7 +74,9 @@ namespace LI2Sup{
   bool g_kf_freeze_gravity = false;
   int g_ref_gravity_axis = 2;       // 0: +X, 1: +Y, 2: -Z (default)
   double g_kf_quit_eps;
-  bool g_kf_dynamic_start = false;  // 默认 false：保持原静态初始化行为
+  bool g_kf_dynamic_start = false;  // 默认 false：由固定窗口运动门控决定 bg0
+  int g_kf_init_imu_samples = 60;  // 零偏/重力只使用前 N 个 IMU，避免整批长度随调度变化
+  double g_kf_init_gyro_mean_max = 0.30;  // 平均角速度模长/Z 轴门限，rad/s
 
   /// submap 
   double g_submap_resolution;
